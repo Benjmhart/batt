@@ -1,0 +1,26 @@
+# Required check `linux`. Runs on the fleet's HTCondor-backed self-hosted runners (ci-condor,
+# station-maintenance fleet 64): the repo needs its line in CI_CONDOR_REPOS
+# ("Benjmhart/batt self-hosted,Linux,X64"). Every command lives in mise.toml.
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  linux:
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: mise run ci

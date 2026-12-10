@@ -17,3 +17,20 @@ name = "batt"
 [[bin]]
 name = "batt"
 path = "src/main.rs"
+
+# The whole planned dependency set, declared once so the first stories (castiron Epic 17) never
+# share a manifest edit. Versions follow castiron's where it has the crate. A story that needs a
+# crate not listed here owns Cargo.toml and Cargo.lock for that change.
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+if-addrs = "0.15.0"
+mdns-sd = "0.21.6"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.0", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

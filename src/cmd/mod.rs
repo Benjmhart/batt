@@ -1,0 +1,45 @@
+//! One module per command group; each later story owns its file.
+
+use std::io::Write;
+use std::process::ExitCode;
+
+pub mod cast;
+pub mod config;
+pub mod control;
+pub mod info;
+pub mod queue;
+pub mod scan;
+pub mod site;
+pub mod state;
+pub mod subs;
+
+/// The options before the command, passed to every command.
+#[derive(Debug)]
+pub struct Global {
+    /// `-d NAME_OR_IP` as given; `None` when absent or empty, so a command can tell it from a config default.
+    pub device: Option<String>,
+}
+
+/// A command's failure: printed as `Error: <message>.`, exit 1.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct UserError(pub String);
+
+impl UserError {
+    pub fn not_implemented() -> Self {
+        Self("not implemented yet".into())
+    }
+}
+
+/// The device a command talks to. Stub: the `-d` value unchanged (17.4 adds aliases and the default).
+#[allow(dead_code)] // called by the commands from 17.3 on
+pub fn select_device(global: &Global) -> Option<String> {
+    global.device.clone()
+}
+
+/// The only place a user error is formatted.
+pub fn fail(err: &UserError) -> ExitCode {
+    // A closed stderr is no reason to panic: the exit code still says it failed.
+    let _ = writeln!(std::io::stderr(), "Error: {err}.");
+    ExitCode::FAILURE
+}

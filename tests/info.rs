@@ -104,15 +104,16 @@ async fn ac1_status_playing() {
          State: PLAYING\nVolume: 50\nVolume muted: False\n"
     );
 
-    // every metadata line, in catt's order whatever the device's
+    // every metadata line, in catt's order whatever the device's. No track: pychromecast reads
+    // `track`, 17.5's MediaInfo `trackNumber` (deviation, forwarded to 17.13).
     let mut m = mp4("Ep");
-    m["metadata"] = json!({ "episode": 3, "season": 2, "seriesTitle": "Show", "trackNumber": 7,
+    m["metadata"] = json!({ "episode": 3, "season": 2, "seriesTitle": "Show",
         "albumName": "Alb", "artist": "Art", "title": "Ep" });
     d.state().media = Some(entry("PAUSED", 0.0, m));
     d.state().volume_muted = true;
     assert_eq!(
         status(&d).await,
-        "Title: Ep\nArtist: Art\nAlbum: Alb\nTrack: 7\nSeries: Show\nSeason: 2\nEpisode: 3\n\
+        "Title: Ep\nArtist: Art\nAlbum: Alb\nSeries: Show\nSeason: 2\nEpisode: 3\n\
          State: PAUSED\nVolume: 50\nVolume muted: True\n"
     );
 }
@@ -127,7 +128,26 @@ async fn ac2_number_rules() {
             .ends_with("Volume: 28\nVolume muted: False\n")
     );
 
-    // whole seconds modulo a day, progress truncated
+    // round(0.296, 2) is 0.3: 30, where truncating level * 100 alone gives 29
+    d.state().volume_level = 0.296;
+    assert!(
+        status(&d)
+            .await
+            .ends_with("Volume: 30\nVolume muted: False\n")
+    );
+    d.state().volume_level = 0.29;
+
+    // progress truncated, not rounded (66.67%); an empty title and episode 0 print nothing
+    let mut m = mp4("");
+    m["metadata"]["episode"] = json!(0);
+    d.state().media = Some(entry("PLAYING", 2400.0, m));
+    assert_eq!(
+        status(&d).await,
+        "Time: 00:40:00 / 01:00:00 (66%)\nRemaining time: 00:20:00\n\
+         State: PLAYING\nVolume: 28\nVolume muted: False\n"
+    );
+
+    // whole seconds modulo a day
     let mut m = mp4("T");
     m["duration"] = json!(100_000.0);
     d.state().media = Some(entry("PLAYING", 90_000.9, m));

@@ -2,8 +2,8 @@
 
 use super::{Global, UserError, select_device};
 use crate::cli::InfoCommand;
-use batt::castv2::{AppSession, CastError, NS_MEDIA};
-use batt::controller::{BACKDROP_APP, Controller, ControllerError, ReceiverInfo, Snapshot};
+use batt::castv2::{NS_MEDIA, ReceiverStatus};
+use batt::controller::{BACKDROP_APP, Controller, ControllerError, Snapshot};
 use batt::discovery::{self, DiscoveryError, Json, json_pretty};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -34,14 +34,14 @@ enum Failure {
 
 impl Failure {
     /// catt's `CastError`: the device cannot be found, connected to or answer in time
-    /// (catt/error.py:58-61, catt/controllers.py:47-49).
+    /// (catt/error.py:58-61, catt/controllers.py:47-49). A dropped or garbled connection ends
+    /// in catt's 30 s wait too. An mDNS or socket failure is not one (zeroconf raises its own).
     fn is_cast(&self) -> bool {
+        use DiscoveryError::{NoDeviceAt, NoDevices, NotFound};
         matches!(
             self,
-            Failure::Find(_)
-                | Failure::Control(
-                    ControllerError::NoResponse(_) | ControllerError::Cast(CastError::Timeout)
-                )
+            Failure::Find(NoDevices | NotFound(_) | NoDeviceAt(_))
+                | Failure::Control(ControllerError::NoResponse(_) | ControllerError::Cast(_))
         )
     }
 }
@@ -55,13 +55,26 @@ fn fetch(desc: Option<&str>, args: &InfoCommand) -> Result<String, Failure> {
         .map_err(Failure::Runtime)?;
     rt.block_on(async {
         let c = Controller::connect(&device).await?;
-        let snap = c.snapshot().await?;
         let json_output = match args {
-            InfoCommand::Status => return Ok(format_status(&snap)),
+            InfoCommand::Status => return Ok(format_status(&c.snapshot().await?)),
             InfoCommand::Info { json_output } => *json_output,
         };
-        let media = media_raw(&c, &snap.receiver).await;
-        let pairs = info_pairs(&snap.receiver, media.as_ref());
+        // catt's `info` waits for the app's media status and fails without one
+        // (catt/controllers.py:350-365); an app without the media namespace is not asked.
+        let r = c
+            .client()
+            .receiver_status()
+            .await
+            .map_err(ControllerError::Cast)?;
+        let media = match r.apps.first() {
+            Some(a) if a.namespaces.iter().any(|n| n == NS_MEDIA) => c
+                .client()
+                .media_status_json(&a.session)
+                .await
+                .map_err(ControllerError::Cast)?,
+            _ => None,
+        };
+        let pairs = info_pairs(&r, media.as_ref());
         Ok(match json_output {
             true => json_pretty(&Json::Obj(
                 pairs
@@ -141,20 +154,6 @@ fn hms(seconds: f64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// The first app's media status as sent; `None` with no app, no media namespace, no session or
-/// no answer (pychromecast then keeps its defaults).
-async fn media_raw(c: &Controller, r: &ReceiverInfo) -> Option<Value> {
-    if !r.namespaces.iter().any(|n| n == NS_MEDIA) {
-        return None;
-    }
-    let app = AppSession {
-        app_id: r.app_id.clone()?,
-        session_id: r.session_id.clone()?,
-        transport_id: r.transport_id.clone()?,
-    };
-    c.client().media_status_json(&app).await.ok().flatten()
-}
-
 /// `INFO_KEYS` with their values: catt's `info` is pychromecast 14.1.1's `MediaStatus.__dict__`
 /// (controllers/media.py:125-142, filled by `update`, :313-347) updated with `CastStatus`'s
 /// (controllers/receiver.py:43-57, filled by `_parse_status`, :290-303), so the receiver's
@@ -163,7 +162,8 @@ async fn media_raw(c: &Controller, r: &ReceiverInfo) -> Option<Value> {
 /// it. `volume_control_type` (CastStatus's last field) is left out: batt's `ReceiverStatus` does
 /// not read `volume.controlType`. pychromecast's `is_stand_by` defaults to True on a video device
 /// that leaves it out; batt prints None.
-fn info_pairs(r: &ReceiverInfo, media: Option<&Value>) -> Vec<(&'static str, Value)> {
+fn info_pairs(r: &ReceiverStatus, media: Option<&Value>) -> Vec<(&'static str, Value)> {
+    let app = r.apps.first();
     let s = media.unwrap_or(&Value::Null);
     let m = match &s["media"] {
         Value::Object(o) if !o.is_empty() => &s["media"],
@@ -199,16 +199,25 @@ fn info_pairs(r: &ReceiverInfo, media: Option<&Value>) -> Vec<(&'static str, Val
         ),
         ("is_active_input", json!(r.is_active_input)),
         ("is_stand_by", json!(r.is_stand_by)),
-        ("app_id", json!(r.app_id)),
-        ("display_name", json!(r.display_name)),
-        ("namespaces", json!(r.namespaces)),
-        ("session_id", json!(r.session_id)),
-        ("transport_id", json!(r.transport_id)),
+        ("app_id", json!(app.map(|a| &a.session.app_id))),
+        (
+            "display_name",
+            json!(app.and_then(|a| a.display_name.as_ref())),
+        ),
+        (
+            "namespaces",
+            json!(app.map_or(&[][..], |a| &a.namespaces[..])),
+        ),
+        ("session_id", json!(app.map(|a| &a.session.session_id))),
+        ("transport_id", json!(app.map(|a| &a.session.transport_id))),
         (
             "status_text",
-            json!(r.status_text.as_deref().unwrap_or_default()),
+            json!(
+                app.and_then(|a| a.status_text.as_deref())
+                    .unwrap_or_default()
+            ),
         ),
-        ("icon_url", json!(r.icon_url)),
+        ("icon_url", json!(app.and_then(|a| a.icon_url.as_ref()))),
     ]
 }
 
@@ -219,8 +228,8 @@ fn py(v: &Value) -> String {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        // `{:?}` is the shortest round-trip form with a `.0`, as Python's float repr
-        Value::Number(n) if n.is_f64() => format!("{:?}", n.as_f64().unwrap_or_default()),
+        // Python's float repr, as `info -j` writes it (`3.0`, `1e+16`)
+        Value::Number(n) if n.is_f64() => json_pretty(&Json::Float(n.as_f64().unwrap_or_default())),
         Value::String(s) => s.clone(),
         _ => v.to_string(),
     }
@@ -249,7 +258,17 @@ fn utc_now() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let (days, secs) = ((t.as_secs() / 86_400) as i64, t.as_secs() % 86_400);
-    // days since 1970-01-01 to a civil date (H. Hinnant's `civil_from_days`)
+    let (year, month, day) = civil_from_days(days);
+    let frac = match t.subsec_micros() {
+        0 => String::new(),
+        us => format!(".{us:06}"),
+    };
+    let (h, mi, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{year:04}-{month:02}-{day:02} {h:02}:{mi:02}:{s:02}{frac}+00:00")
+}
+
+/// Days since 1970-01-01 to (year, month, day) (H. Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -258,11 +277,22 @@ fn utc_now() -> String {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let frac = match t.subsec_micros() {
-        0 => String::new(),
-        us => format!(".{us:06}"),
-    };
-    let (h, mi, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    format!("{year:04}-{month:02}-{day:02} {h:02}:{mi:02}:{s:02}{frac}+00:00")
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn civil_from_days_known_dates() {
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (59, (1970, 3, 1)),
+            (11_016, (2000, 2, 29)),
+            (20_798, (2026, 12, 11)),
+            (47_541, (2100, 3, 1)),
+        ] {
+            assert_eq!(super::civil_from_days(days), date, "{days}");
+        }
+    }
 }

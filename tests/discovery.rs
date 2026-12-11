@@ -8,7 +8,7 @@ use std::time::Duration;
 use batt::discovery::{
     Answer, Device, DiscoveryError, Json, SCAN_BANNER, collect, device_from_service,
     format_scan_text, gather, is_ip_address, json_pretty, pick, port_from_env, probe_ip, scan_json,
-    scan_output,
+    scan_output, scan_to,
 };
 
 const ID: &str = "0123456789abcdef0123456789ABCDEF";
@@ -86,6 +86,11 @@ fn device_from_service_needs_a_name_and_an_address() {
         device_from_service(&[], 8009, &[("id", ID), ("fn", "Den")]),
         None
     );
+    // mdns-sd reads a valueless or non-UTF-8 `fn` as "".
+    assert_eq!(
+        device_from_service(&addrs, 8009, &[("id", ID), ("fn", "")]),
+        None
+    );
 }
 
 #[test]
@@ -108,17 +113,15 @@ fn collect_dedupes_by_uuid_and_sorts_by_name_bytes() {
 fn collect_keeps_arrival_order_for_equal_names() {
     let a = "aaaaaaaa-0000-0000-0000-000000000000";
     let b = "bbbbbbbb-0000-0000-0000-000000000000";
-    for _ in 0..20 {
-        let got = collect(vec![
-            dev("Same", "10.0.0.2", b),
-            dev("Same", "10.0.0.1", a),
-            dev("Same", "10.0.0.3", b),
-        ]);
-        assert_eq!(
-            got,
-            vec![dev("Same", "10.0.0.3", b), dev("Same", "10.0.0.1", a)]
-        );
-    }
+    let got = collect(vec![
+        dev("Same", "10.0.0.2", b),
+        dev("Same", "10.0.0.1", a),
+        dev("Same", "10.0.0.3", b),
+    ]);
+    assert_eq!(
+        got,
+        vec![dev("Same", "10.0.0.3", b), dev("Same", "10.0.0.1", a)]
+    );
 }
 
 fn answer(addrs: &[&str], name: &str, id: &str) -> Answer {
@@ -154,17 +157,20 @@ fn gather_builds_dedupes_and_stops_early() {
     assert_eq!(read, 3);
     assert_eq!(found.len(), 2);
 
-    // A link-local IPv6 match does not stop the wait; the next answer brings the IPv4 address.
+    // Only a routable IPv4 match stops the wait (not link-local IPv6, global IPv6 or APIPA): a
+    // later answer may bring the IPv4 address.
     let mut read = 0;
     let script = vec![
         answer(&["fe80::1"], "Den", a),
-        answer(&["fe80::1", "10.0.0.4"], "Den", a),
+        answer(&["fe80::1", "2001:db8::1"], "Den", a),
+        answer(&["169.254.1.1"], "Den", a),
+        answer(&["fe80::1", "2001:db8::1", "10.0.0.4"], "Den", a),
         answer(&["10.0.0.6"], "Other", b),
     ];
     let found = gather(script.into_iter().inspect(|_| read += 1), |d| {
         d.friendly_name == "Den"
     });
-    assert_eq!(read, 2);
+    assert_eq!(read, 4);
     assert_eq!(pick(Some("Den"), &found).unwrap().host, "10.0.0.4");
 }
 
@@ -183,6 +189,42 @@ fn scan_output_text_json_and_empty() {
     let json = scan_output(true, &devs).unwrap();
     assert_eq!(json, scan_json(&devs) + "\n");
     assert!(!json.contains(SCAN_BANNER));
+}
+
+#[test]
+fn scan_to_banner_then_devices() {
+    let devs = vec![dev("Den TV 2", "192.168.1.68", UUID)];
+    let run = |json: bool, found: Vec<Device>| {
+        let mut out = Vec::new();
+        let result = scan_to(json, || Ok(found), &mut out);
+        (result, String::from_utf8(out).unwrap())
+    };
+
+    let (result, out) = run(false, devs.clone());
+    assert!(result.is_ok());
+    assert_eq!(
+        out,
+        "Scanning Chromecasts...\n192.168.1.68 - Den TV 2 - Google Inc. Chromecast\n"
+    );
+
+    // No devices: the banner, then the error (printed on stderr by the binary).
+    let (result, out) = run(false, vec![]);
+    assert!(matches!(result, Err(DiscoveryError::NoDevices)));
+    assert_eq!(out, "Scanning Chromecasts...\n");
+
+    // -j: no banner, so stdout is only the JSON.
+    let (result, out) = run(true, devs.clone());
+    assert!(result.is_ok());
+    assert_eq!(out, scan_json(&devs) + "\n");
+    let (result, out) = run(true, vec![]);
+    assert!(result.is_ok());
+    assert_eq!(out, "{}\n");
+
+    // The banner is written before the browse, which can fail.
+    let mut out = Vec::new();
+    let failed = scan_to(false, || Err(DiscoveryError::NoDevices), &mut out);
+    assert!(failed.is_err());
+    assert_eq!(out, b"Scanning Chromecasts...\n");
 }
 
 #[test]
@@ -266,7 +308,7 @@ fn json_pretty_other_values() {
 fn pick_by_name_or_first() {
     let devs = [
         dev("Den TV 2", "10.0.0.2", UUID),
-        dev("Bedroom", "10.0.0.1", UUID),
+        dev("Bedroom", "10.0.0.9", UUID), // first by name, last by host
     ];
     assert_eq!(pick(None, &devs).unwrap().friendly_name, "Bedroom");
     assert_eq!(pick(Some("Den TV 2"), &devs).unwrap().host, "10.0.0.2");

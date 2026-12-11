@@ -43,15 +43,17 @@ pub enum DiscoveryError {
     NoDeviceAt(String),
     #[error("mDNS browse failed: {0}")]
     Mdns(#[from] mdns_sd::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 /// Builds a device from one resolved mDNS service: TXT `id` (32 hex digits) is the uuid, `fn` the
-/// name, `md` the model. `None` without a name, a valid id (the dedupe key) or an address. The
+/// name, `md` the model. `None` without a (non-empty) name, a valid id (the dedupe key) or an address. The
 /// address preferred: IPv4, then global IPv6, then link-local IPv4, then link-local IPv6 (which
 /// needs a scope id the Cast client refuses).
 pub fn device_from_service(addrs: &[IpAddr], port: u16, txt: &[(&str, &str)]) -> Option<Device> {
     let get = |key: &str| txt.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-    let friendly_name = get("fn")?.to_owned();
+    let friendly_name = get("fn").filter(|n| !n.is_empty())?.to_owned();
     let uuid = hyphenated_uuid(get("id")?)?;
     let host = addrs
         .iter()
@@ -173,7 +175,8 @@ fn browse_until(
 pub type Answer = (Vec<IpAddr>, u16, Vec<(String, String)>);
 
 /// The devices in a stream of answers, as [`collect`], stopping after the first device `done`
-/// holds for, unless its address is link-local IPv6 (a later answer may bring a usable one).
+/// holds for, unless its address is not a routable IPv4 one (mdns-sd answers as soon as one
+/// address is known; a later answer may bring the IPv4 address `scan` would show).
 pub fn gather(
     answers: impl IntoIterator<Item = Answer>,
     done: impl Fn(&Device) -> bool,
@@ -184,13 +187,30 @@ pub fn gather(
         let Some(d) = device_from_service(&addrs, port, &txt) else {
             continue;
         };
-        let stop = done(&d) && !d.host.parse::<IpAddr>().is_ok_and(|a| needs_scope(&a));
+        let stop = done(&d)
+            && matches!(d.host.parse::<IpAddr>(), Ok(IpAddr::V4(v4)) if !v4.is_link_local());
         seen.push(d);
         if stop {
             break;
         }
     }
     collect(seen)
+}
+
+/// `scan`: the banner (not with `-j`; before the wait, so the user sees something happen), then
+/// what `browse` finds, as [`scan_output`].
+pub fn scan_to(
+    json: bool,
+    browse: impl FnOnce() -> Result<Vec<Device>, DiscoveryError>,
+    out: &mut impl std::io::Write,
+) -> Result<(), DiscoveryError> {
+    if !json {
+        writeln!(out, "{SCAN_BANNER}")?;
+        out.flush()?;
+    }
+    let text = scan_output(json, &browse()?)?;
+    out.write_all(text.as_bytes())?;
+    Ok(())
 }
 
 /// What `scan` prints after its banner: the `-j` object (`{}` when empty) or the text lines.

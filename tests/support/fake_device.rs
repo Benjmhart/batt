@@ -3,7 +3,7 @@
 //! An in-process fake Cast device: a TLS listener on 127.0.0.1 (an ephemeral port) with the
 //! committed test-only certificate (`cast_test_cert.pem`/`cast_test_key.pem`, self-signed, CN
 //! `cast-fake`). It answers nothing by itself: the test reads what the client sent (every
-//! message is also kept in `sent`) and scripts each reply, so a test can also stay silent
+//! message read is also kept in `sent`) and scripts each reply, so a test can also stay silent
 //! (timeouts, unanswered pings). The functions at the end build the common replies.
 
 use batt::castv2::{self, CastMessage};
@@ -68,7 +68,7 @@ impl CastFake {
 
 pub struct FakeConn {
     stream: TlsStream<TcpStream>,
-    /// Every message the client sent, in order (pings included).
+    /// Every message read so far (by `recv`), in order, pings included.
     pub sent: Vec<CastMessage>,
 }
 

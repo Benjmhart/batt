@@ -11,6 +11,7 @@ use batt::castv2::{
     NS_HEARTBEAT, NS_MEDIA, NS_RECEIVER, RECEIVER, SENDER, TextTrack,
 };
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use support::fake_device::{
     CastFake, DEFAULT_MEDIA_RECEIVER, FakeConn, error_reply, media_status, receiver_status,
@@ -246,6 +247,102 @@ async fn a_ping_is_answered_while_a_request_waits() {
             .await;
     });
     assert_eq!(status.unwrap().len(), 2);
+}
+
+// new (Testing mutation check: the PONG priority path). The fake stops reading until the
+// client's writer is stuck in a write and its send queue is full; the PONG must still come
+// ahead of that backlog (sent through the queue, it would be dropped or come last). Also: a
+// `join` dropped while its `CONNECT` waits for the queue leaves the transport unmarked.
+#[tokio::test]
+async fn a_pong_overtakes_a_full_send_queue_and_a_dropped_join_unmarks() {
+    let (client, mut dev) = connected(Duration::from_secs(30), NO_PING).await;
+    let a = app();
+    let other = AppSession {
+        transport_id: "transport-2".into(),
+        ..app()
+    };
+    let queued = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let blob = json!({ "type": "blob", "pad": "x".repeat(60 * 1024) });
+    let flood = async {
+        while !stop.load(Ordering::SeqCst) {
+            client.send(&a, NS_TEST, &blob).await.unwrap();
+            queued.fetch_add(1, Ordering::SeqCst);
+        }
+        let last = json!({ "type": "last" });
+        client.send(&a, NS_TEST, &last).await.unwrap();
+    };
+    let device = async {
+        // stalled: no send finished for 300 ms
+        let mut seen = 0;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let now = queued.load(Ordering::SeqCst);
+            if now == seen && now > 0 {
+                break;
+            }
+            seen = now;
+        }
+        stop.store(true, Ordering::SeqCst);
+        dev.send(RECEIVER, NS_HEARTBEAT, &json!({ "type": "PING" }))
+            .await;
+        let r = tokio::time::timeout(Duration::from_millis(300), client.media_status(&other));
+        assert!(
+            r.await.is_err(),
+            "the CONNECT should wait for the full queue"
+        );
+        let (mut pong, mut after) = (false, 0);
+        loop {
+            let m = dev.recv().await.unwrap();
+            let v: Value = serde_json::from_str(m.payload.as_deref().unwrap()).unwrap();
+            if m.namespace == NS_HEARTBEAT && v["type"] == "PONG" {
+                pong = true;
+            } else if m.namespace == NS_TEST {
+                after += usize::from(pong);
+                if v["type"] == "last" {
+                    break;
+                }
+            }
+        }
+        assert!(pong, "no PONG");
+        assert!(
+            after >= 32,
+            "the PONG came after the backlog: {after} behind it"
+        );
+    };
+    tokio::join!(flood, device);
+    // the dropped call's transport is not marked: the next call CONNECTs first
+    let (s, ()) = tokio::join!(client.media_status(&other), async {
+        let m = dev.recv().await.unwrap();
+        assert_eq!(
+            (m.namespace.as_str(), m.destination_id.as_str()),
+            (NS_CONNECTION, "transport-2"),
+        );
+        let (_, v) = dev.recv_on(NS_MEDIA).await;
+        dev.send(
+            "transport-2",
+            NS_MEDIA,
+            &media_reply(&v["requestId"], "PLAYING"),
+        )
+        .await;
+    });
+    s.unwrap();
+}
+
+// new (review: a zero ping interval or a huge timeout must not panic)
+#[tokio::test]
+async fn a_zero_ping_interval_and_a_huge_timeout_do_not_panic() {
+    // a zero interval pings at once (then misses its pongs and closes as `Gone`)
+    let (_client, mut dev) = connected(T, Duration::ZERO).await;
+    let (_, v) = dev.recv_on(NS_HEARTBEAT).await;
+    assert_eq!(v["type"], "PING");
+    let (client, mut dev) = connected(Duration::MAX, NO_PING).await;
+    let (launched, ()) = tokio::join!(client.launch("ABCDEF12"), async {
+        let (_, v) = dev.recv_on(NS_RECEIVER).await;
+        dev.send(RECEIVER, NS_RECEIVER, &both(&v["requestId"]))
+            .await;
+    });
+    assert_eq!(launched.unwrap(), app());
 }
 
 // ports 8.7 `three_unanswered_pings_close_the_connection_as_gone`
@@ -907,6 +1004,37 @@ async fn unsolicited_statuses_reach_media_and_receiver_subscribers() {
     );
     // each sees only its own namespace
     assert!(media.try_recv().is_err() && receiver.try_recv().is_err());
+}
+
+// new (review: a `send` that returned Ok is written even if the client is dropped at once)
+#[tokio::test]
+async fn a_send_right_before_the_drop_reaches_the_device() {
+    let (client, mut dev) = connected(T, NO_PING).await;
+    let bye = json!({ "type": "bye" });
+    client.send(&app(), NS_TEST, &bye).await.unwrap();
+    drop(client);
+    let (_, v) = dev.recv_on(NS_TEST).await;
+    assert_eq!(v, bye);
+    assert_eq!(
+        dev.recv().await,
+        None,
+        "dropping the client closes the connection"
+    );
+}
+
+// new (review: JSON would send a NaN time as `null`)
+#[tokio::test]
+async fn non_finite_times_are_refused_before_sending() {
+    let (client, _dev) = connected(T, NO_PING).await;
+    let a = app();
+    let r = client.seek(&a, 7, f64::NAN).await;
+    assert!(matches!(r, Err(CastError::Protocol(_))), "{r:?}");
+    let req = LoadRequest {
+        current_time: f64::INFINITY,
+        ..LoadRequest::default()
+    };
+    let r = client.load(&a, &req).await;
+    assert!(matches!(r, Err(CastError::Protocol(_))), "{r:?}");
 }
 
 // ports 8.7 `an_oversized_send_fails_alone_and_the_connection_stays_up`

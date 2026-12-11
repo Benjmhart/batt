@@ -33,6 +33,8 @@ const QUEUE: usize = 64;
 const CONTROL_QUEUE: usize = 4;
 /// How often `launch` re-reads the status while the app is starting.
 const LAUNCH_POLL: Duration = Duration::from_millis(500);
+/// The longest timeout or ping interval used: `Instant` arithmetic overflows past it.
+const MAX_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub const SENDER: &str = "sender-0";
 pub const RECEIVER: &str = "receiver-0";
@@ -171,7 +173,7 @@ pub fn decode(mut b: &[u8]) -> Result<CastMessage, CastError> {
 }
 
 /// Reads one frame: a 4-byte big-endian length, then the body. The end of the stream before
-/// a frame starts is `Gone`; one cut inside a frame is `Protocol`.
+/// the body (inside the length too) is `Gone`; one cut inside the body is `Protocol`.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<CastMessage, CastError> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await.map_err(|_| CastError::Gone)?;
@@ -461,7 +463,8 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, CastError> {
     Ok(Arc::new(cfg))
 }
 
-/// One TLS connection to one Cast device. Dropping it closes the connection.
+/// One TLS connection to one Cast device. Dropping it closes the connection once the writer
+/// has sent what is already queued (a `send` that returned `Ok` is not lost).
 pub struct CastClient {
     shared: Arc<Shared>,
     out: mpsc::Sender<CastMessage>,
@@ -502,12 +505,6 @@ impl Drop for Waiting<'_> {
     }
 }
 
-impl Drop for CastClient {
-    fn drop(&mut self) {
-        self.shared.close(CastError::Gone);
-    }
-}
-
 impl CastClient {
     /// Connects to `address` (port 8009 unless given). `timeout` bounds the connect, the TLS
     /// handshake, every write and every request.
@@ -516,11 +513,15 @@ impl CastClient {
     }
 
     /// `connect` with another ping interval (a test seam; production uses `PING_INTERVAL`).
+    #[doc(hidden)]
     pub async fn connect_with(
         address: &str,
         t: Duration,
         ping_every: Duration,
     ) -> Result<CastClient, CastError> {
+        // a zero ping interval panics in `interval_at`; a huge wait overflows `Instant`
+        let t = t.min(MAX_WAIT);
+        let ping_every = ping_every.clamp(Duration::from_millis(1), MAX_WAIT);
         let (host, port) = split_address(address)?;
         let tcp = timeout(t, TcpStream::connect((host.as_str(), port)))
             .await
@@ -640,7 +641,8 @@ impl CastClient {
 
     /// Returns `app_id`'s session: the running one without a `LAUNCH`, else launches it and
     /// waits until a `RECEIVER_STATUS` lists it. One deadline (the client's timeout) bounds the
-    /// first status, the `LAUNCH` and every poll.
+    /// first status, the `LAUNCH` and every poll. Callers serialize `launch` of one app: two
+    /// overlapping calls would both send `LAUNCH`.
     pub async fn launch(&self, app_id: &str) -> Result<AppSession, CastError> {
         let deadline = Instant::now() + self.timeout;
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -651,6 +653,9 @@ impl CastClient {
         expect(&v, "RECEIVER_STATUS")?;
         if let Some(running) = apps(&v).into_iter().find(|a| a.app_id == app_id) {
             return Ok(running);
+        }
+        if left().is_zero() {
+            return Err(CastError::Timeout); // no LAUNCH the caller would never hear about
         }
         let launch = json!({ "type": "LAUNCH", "appId": app_id });
         let v = self
@@ -703,6 +708,7 @@ impl CastClient {
         app: &AppSession,
         req: &LoadRequest,
     ) -> Result<Option<MediaStatus>, CastError> {
+        finite(req.current_time)?;
         let tracks: Vec<Value> = req
             .tracks
             .iter()
@@ -777,6 +783,7 @@ impl CastClient {
         media_session_id: i64,
         seconds: f64,
     ) -> Result<Option<MediaStatus>, CastError> {
+        finite(seconds)?;
         let body =
             json!({ "type": "SEEK", "mediaSessionId": media_session_id, "currentTime": seconds });
         self.media(app, body).await
@@ -818,6 +825,14 @@ impl CastClient {
         }
         rx
     }
+}
+
+/// JSON would send a NaN or infinite time as `null`.
+fn finite(seconds: f64) -> Result<(), CastError> {
+    if seconds.is_finite() {
+        return Ok(());
+    }
+    Err(CastError::Protocol(format!("time {seconds} is not finite")))
 }
 
 /// A reply of another type is `Protocol` (e.g. `LOAD_FAILED`, `INVALID_REQUEST`).
@@ -905,9 +920,10 @@ async fn write_loop(
                     payload: Some(json!({ "type": "PING" }).to_string()),
                 }
             }
+            // the client was dropped and everything it queued is written
             m = rx.recv() => match m {
                 Some(m) => m,
-                None => return,
+                None => return shared.close(CastError::Gone),
             },
         };
         match timeout(t, write_frame(&mut wr, &msg)).await {

@@ -5,3 +5,4 @@
 
 pub mod dmr;
 pub mod fake_device;
+pub mod http;

@@ -1,8 +1,368 @@
-//! cast (17.7).
+//! cast (17.7): a direct media URL or a local file in the Default Media Receiver, with catt's
+//! output, waits and errors (`catt/cli.py:252-357`). Site URLs are 17.9's, subtitles 17.8's.
 
-use super::{Global, UserError};
-use crate::cli::CastArgs;
+use super::{Global, UserError, select_device};
+use crate::cli::{CastArgs, StreamType};
+use batt::castv2::{CastError, Incoming, NS_MEDIA};
+use batt::controller::{Controller, ControllerError};
+use batt::discovery::{self, Device, DiscoveryError};
+use batt::serve::{self, Body, Route, ServeError, Server};
+use serde_json::json;
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc;
 
-pub fn run(_global: &Global, _args: &CastArgs) -> Result<(), UserError> {
-    Err(UserError::not_implemented())
+const DEFAULT_MEDIA_RECEIVER: &str = "CC1AD845";
+/// catt's `WAIT_PLAY_TIMEOUT` and `WAIT_TIMEOUT`.
+const WAIT: Duration = Duration::from_secs(30);
+/// Test seam: milliseconds that replace `WAIT`, so a test of a device that never plays is quick.
+const WAIT_ENV: &str = "BATT_TEST_WAIT_MS";
+/// The `requestId` of the `LOAD`. It is sent with `CastClient::send`, not `load`, so its reply
+/// (a `MEDIA_STATUS`, or a `LOAD_FAILED` with its `detailedErrorCode`, which `load`'s error
+/// drops) reaches the media subscription. The client numbers its own requests from 1, one per
+/// request, so it never reaches this id in one run.
+const LOAD_REQUEST_ID: u64 = 2_000_000_000;
+
+#[derive(Debug, thiserror::Error)]
+enum CastCmdError {
+    #[error(transparent)]
+    Find(#[from] DiscoveryError),
+    #[error(transparent)]
+    Control(#[from] ControllerError),
+    #[error(transparent)]
+    Cast(#[from] CastError),
+    #[error(transparent)]
+    Serve(#[from] ServeError),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error(
+        "Chromecast failed to load media (error code {0}). The media format or codec may not be supported by this device"
+    )]
+    LoadFailed(i64),
+    #[error("Waiting for the media session to become active timed out after 30 seconds")]
+    NoSession,
+    #[error("Playback of {0} file has failed")]
+    PlaybackFailed(&'static str),
+}
+
+/// What to cast, decided before any device is looked up.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    /// The argument as printed (`Casting ... file <shown>...`).
+    shown: String,
+    /// A local file to serve; `None`: `shown` is the URL itself.
+    local: Option<PathBuf>,
+    content_type: &'static str,
+    title: String,
+}
+
+pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    let plan = plan(&args.video_url, args.title.as_deref(), || {
+        from_stdin(stdin.lock(), terminal)
+    })?;
+    let desc = select_device(global)?;
+    let fail = |e: &dyn std::fmt::Display| UserError(e.to_string());
+    let device = discovery::find_device(desc.as_deref()).map_err(|e| fail(&e))?;
+    let wait = std::env::var(WAIT_ENV)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(WAIT, Duration::from_millis);
+    // main builds no runtime (17.1), so each run has its own.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| fail(&e))?;
+    rt.block_on(cast(&device, &plan, args, wait))
+        .map_err(|e| fail(&e))
+}
+
+/// `-` as catt reads it: stdin trimmed, unless stdin is a terminal (`catt/cli.py:90-95`).
+fn from_stdin(mut stdin: impl Read, terminal: bool) -> Result<String, UserError> {
+    if terminal {
+        return Err(UserError("No input received from stdin".into()));
+    }
+    let mut bytes = Vec::new();
+    stdin
+        .read_to_end(&mut bytes)
+        .map_err(|e| UserError(e.to_string()))?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+/// catt's URL argument checks (`catt/cli.py:89-101`) and the split between a direct media URL
+/// (its path's extension is a known media or image type) and a site URL (17.9's).
+fn plan(
+    arg: &OsStr,
+    title: Option<&str>,
+    stdin: impl FnOnce() -> Result<String, UserError>,
+) -> Result<Plan, UserError> {
+    let arg = match arg == "-" {
+        true => stdin()?.into(),
+        false => arg.to_owned(),
+    };
+    let text = arg.to_string_lossy().into_owned();
+    let title = |name: &Path| match title {
+        Some(t) => t.to_owned(),
+        None => name
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+    };
+    if text.contains("://") {
+        let base = url_basename(&text);
+        let content_type = serve::known_mime(base)
+            .filter(|m| {
+                ["video/", "audio/", "image/"]
+                    .iter()
+                    .any(|k| m.starts_with(k))
+            })
+            .ok_or_else(|| {
+                UserError("Site URLs need yt-dlp support, which is not built yet".into())
+            })?;
+        return Ok(Plan {
+            title: title(Path::new(base)),
+            shown: text,
+            local: None,
+            content_type,
+        });
+    }
+    let path = PathBuf::from(&arg);
+    if !path.is_file() {
+        return Err(UserError("The chosen file does not exist".into()));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(Plan {
+        content_type: serve::guess_mime(&name),
+        title: title(&path),
+        shown: text,
+        local: Some(path),
+    })
+}
+
+/// The last segment of the URL's path, without query or fragment (yt-dlp's
+/// `url_basename`): `http://h/dir/clip.mkv?x=1` is `clip.mkv`.
+fn url_basename(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    path.trim_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+}
+
+fn say(line: &str) -> Result<(), CastCmdError> {
+    Ok(writeln!(std::io::stdout(), "{line}")?)
+}
+
+async fn cast(
+    device: &Device,
+    plan: &Plan,
+    args: &CastArgs,
+    wait: Duration,
+) -> Result<(), CastCmdError> {
+    let c = Controller::connect(device).await?;
+    let client = c.client();
+    let app = client.launch(DEFAULT_MEDIA_RECEIVER).await?;
+    let image = plan.content_type.starts_with("image/");
+    let kind = match plan.local {
+        Some(_) => "local",
+        None => "remote",
+    };
+    let mut server = None;
+    let content_id = match &plan.local {
+        None => plan.shown.clone(),
+        Some(file) => {
+            let ip = device
+                .host
+                .parse()
+                .map_err(|_| ServeError::NoLocalAddress)
+                .and_then(serve::local_ip)?;
+            let path = serve::random_path();
+            let route = Route {
+                path: path.clone(),
+                body: Body::File(file.clone()),
+                content_type: plan.content_type.to_owned(),
+            };
+            let s = Server::start(ip, vec![route], image).await?;
+            let url = s.url(&path);
+            server = Some(s);
+            url
+        }
+    };
+    say(&format!("Casting {kind} file {}...", plan.shown))?;
+    let verb = if image { "Showing" } else { "Playing" };
+    let name = &device.friendly_name;
+    say(&format!("{verb} \"{}\" on \"{name}\"...", plan.title))?;
+    if let Some(level) = args.volume {
+        c.volume(level).await?;
+    }
+    let stream_type = match args.stream_type {
+        Some(StreamType::None) => "NONE",
+        Some(StreamType::Live) => "LIVE",
+        Some(StreamType::Buffered) | None => "BUFFERED",
+    };
+    let mut load = json!({
+        "type": "LOAD",
+        "requestId": LOAD_REQUEST_ID,
+        "sessionId": app.session_id,
+        "media": {
+            "contentId": content_id,
+            "contentType": plan.content_type,
+            "streamType": stream_type,
+            "metadata": { "metadataType": 0, "title": plan.title },
+        },
+        "autoplay": true,
+    });
+    // as pychromecast: no `currentTime` unless `-t` gives one
+    if let Some(t) = args.seek_to {
+        load["currentTime"] = t.into();
+    }
+    let mut watch = Watch {
+        rx: client.subscribe(&[NS_MEDIA]),
+        state: None,
+        active: false,
+    };
+    client.send(&app, NS_MEDIA, &load).await?;
+    // catt's block_until_active (catt/controllers.py:610-619)
+    match tokio::time::timeout(wait, watch.until(|w| w.active)).await {
+        Ok(r) => r?,
+        Err(_) => return Err(CastCmdError::NoSession),
+    }
+    if plan.local.is_some() {
+        say("Serving local file(s).")?;
+    }
+    if !image && (plan.local.is_some() || args.block) {
+        let playing = |w: &Watch| w.state.as_deref() == Some("PLAYING");
+        match tokio::time::timeout(wait, watch.until(playing)).await {
+            // a dropped connection never plays: catt's wait just runs out
+            Ok(Err(CastCmdError::Cast(_))) | Err(_) => {
+                return Err(CastCmdError::PlaybackFailed(kind));
+            }
+            Ok(r) => r?,
+        }
+        let ended = |w: &Watch| matches!(w.state.as_deref(), Some("IDLE" | "UNKNOWN"));
+        watch.until(ended).await?;
+    } else if let Some(s) = server.as_mut().filter(|_| image) {
+        s.finished().await;
+    }
+    Ok(())
+}
+
+/// The media session as the device's `MEDIA_STATUS` messages give it, from the `LOAD` on (catt's
+/// `MediaStatusListener`: the state so far counts, `catt/controllers.py:261-283`).
+struct Watch {
+    rx: mpsc::Receiver<Incoming>,
+    state: Option<String>,
+    /// A status has named a media session.
+    active: bool,
+}
+
+impl Watch {
+    /// Reads messages until `done` holds. A `LOAD_FAILED` with an error code ends it (one without
+    /// is ignored, as pychromecast does); so does a closed connection (`Gone`).
+    async fn until(&mut self, done: impl Fn(&Watch) -> bool) -> Result<(), CastCmdError> {
+        while !done(self) {
+            let Some(m) = self.rx.recv().await else {
+                return Err(CastError::Gone.into());
+            };
+            let v = &m.json;
+            match v["type"].as_str() {
+                Some("LOAD_FAILED") => {
+                    if let Some(code) = v["detailedErrorCode"].as_i64() {
+                        return Err(CastCmdError::LoadFailed(code));
+                    }
+                }
+                Some("MEDIA_STATUS") => {
+                    // an empty status list changes nothing (pychromecast's MediaStatus.update)
+                    if let Some(s) = v["status"].as_array().and_then(|s| s.first()) {
+                        if let Some(p) = s["playerState"].as_str() {
+                            self.state = Some(p.to_owned());
+                        }
+                        self.active |= s["mediaSessionId"].is_i64();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_stdin() -> Result<String, UserError> {
+        panic!("stdin read")
+    }
+
+    #[test]
+    fn stdin_is_trimmed_unless_a_terminal() {
+        let url = from_stdin(&b"  http://h/a.mp4 \n"[..], false).unwrap();
+        assert_eq!(url, "http://h/a.mp4");
+        let err = from_stdin(&b"http://h/a.mp4"[..], true).unwrap_err();
+        assert_eq!(err.to_string(), "No input received from stdin");
+        let p = plan(OsStr::new("-"), None, || Ok("http://h/x/clip.webm".into())).unwrap();
+        assert_eq!(
+            (p.shown.as_str(), p.title.as_str()),
+            ("http://h/x/clip.webm", "clip")
+        );
+    }
+
+    #[test]
+    fn urls_split_into_direct_and_site() {
+        let p = plan(OsStr::new("https://h/d/clip.mkv?t=1#x"), None, no_stdin).unwrap();
+        assert_eq!(
+            p,
+            Plan {
+                shown: "https://h/d/clip.mkv?t=1#x".into(),
+                local: None,
+                content_type: "video/x-matroska",
+                title: "clip".into(),
+            }
+        );
+        let p = plan(OsStr::new("http://h/a.JPG"), Some("T"), no_stdin).unwrap();
+        assert_eq!((p.content_type, p.title.as_str()), ("image/jpeg", "T"));
+        for site in [
+            "https://host/watch?v=1",
+            "http://h/a.m4v",
+            "http://h/s.srt",
+            "http://h/",
+            "http://h",
+        ] {
+            let err = plan(OsStr::new(site), None, no_stdin).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Site URLs need yt-dlp support, which is not built yet",
+                "{site}"
+            );
+        }
+        assert_eq!(url_basename("http://h/dir/"), "dir");
+    }
+
+    #[test]
+    fn a_missing_file_or_a_folder_is_an_error() {
+        let err = plan(OsStr::new("/no/such/file.mp4"), None, no_stdin).unwrap_err();
+        assert_eq!(err.to_string(), "The chosen file does not exist");
+        let dir = tempfile::tempdir().unwrap();
+        let err = plan(dir.path().as_os_str(), None, no_stdin).unwrap_err();
+        assert_eq!(err.to_string(), "The chosen file does not exist");
+    }
+
+    #[test]
+    fn error_texts() {
+        assert_eq!(
+            CastCmdError::LoadFailed(104).to_string(),
+            "Chromecast failed to load media (error code 104). The media format or codec may not be supported by this device"
+        );
+        assert_eq!(
+            CastCmdError::from(ServeError::NoLocalAddress).to_string(),
+            "Local IP-address could not be determined"
+        );
+    }
 }

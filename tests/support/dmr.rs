@@ -30,6 +30,16 @@ pub struct DmrState {
     pub media_silent: bool,
     /// `RECEIVER_STATUS` leaves out `volume.level`.
     pub no_volume_level: bool,
+    /// A `LOAD` gets a `LOAD_FAILED` reply with this `detailedErrorCode` (17.7).
+    pub load_fails: Option<i64>,
+    /// After answering a `LOAD` (17.7): `GET` its `contentId`, then these paths on the same
+    /// host, one connection each, as a Cast device fetches media; replies go to `fetched`.
+    pub fetch_on_load: Option<Vec<String>>,
+    /// After answering a `LOAD` (and fetching) (17.7): these `MEDIA_STATUS.status[0]` entries,
+    /// each pushed in order as an unsolicited status (`requestId` 0).
+    pub after_load: Vec<Value>,
+    /// What `fetch_on_load` got, in order: `None` for a refused connection.
+    pub fetched: Vec<Option<(u16, Vec<u8>)>>,
 }
 
 type Received = Arc<Mutex<Vec<(String, Value)>>>;
@@ -123,6 +133,10 @@ async fn serve(mut conn: FakeConn, state: Arc<Mutex<DmrState>>, received: Receiv
                 }
                 receiver_status(id, &s)
             }
+            (NS_MEDIA, "LOAD") if scripted_load(&state, &m.destination_id) => {
+                on_load(&mut conn, &m.destination_id, &v, &state).await;
+                continue;
+            }
             (NS_MEDIA, _) => {
                 let s = state.lock().unwrap();
                 // only a running app answers, on its own transport (else no reply at all)
@@ -177,4 +191,52 @@ pub fn media(state: &str, current_time: f64, duration: Option<f64>, stream: Opti
         s["media"]["streamType"] = t.into();
     }
     s
+}
+
+/// Whether a `LOAD` to `transport` is scripted (`load_fails`, `fetch_on_load`, `after_load`)
+/// and would be answered at all (a running app's transport, not `media_silent`).
+fn scripted_load(state: &Mutex<DmrState>, transport: &str) -> bool {
+    let s = state.lock().unwrap();
+    let scripted = s.load_fails.is_some() || s.fetch_on_load.is_some() || !s.after_load.is_empty();
+    scripted && !s.media_silent && s.apps.iter().any(|a| a["transportId"] == transport)
+}
+
+/// A scripted `LOAD`: the reply, then the fetches, then the pushed statuses.
+async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mutex<DmrState>) {
+    let id = &load["requestId"];
+    let (fails, media, fetch, after) = {
+        let s = state.lock().unwrap();
+        (
+            s.load_fails,
+            s.media.clone(),
+            s.fetch_on_load.clone(),
+            s.after_load.clone(),
+        )
+    };
+    if let Some(code) = fails {
+        let reply = json!({ "type": "LOAD_FAILED", "requestId": id, "itemId": 1,
+            "detailedErrorCode": code });
+        return conn.send(transport, NS_MEDIA, &reply).await;
+    }
+    let status: Vec<Value> = media.into_iter().collect();
+    let reply = json!({ "type": "MEDIA_STATUS", "requestId": id, "status": status });
+    conn.send(transport, NS_MEDIA, &reply).await;
+    if let Some(paths) = fetch {
+        let url = load["media"]["contentId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (addr, _) = super::http::split(&url);
+        let mut urls = vec![url.clone()];
+        urls.extend(paths.iter().map(|p| format!("http://{addr}{p}")));
+        for u in urls {
+            let got = super::http::request("GET", &u, "").await;
+            let got = got.map(|r| (r.status, r.body));
+            state.lock().unwrap().fetched.push(got);
+        }
+    }
+    for s in after {
+        let push = json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [s] });
+        conn.send(transport, NS_MEDIA, &push).await;
+    }
 }

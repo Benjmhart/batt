@@ -106,16 +106,18 @@ impl MediaInfo {
         }
     }
 
-    /// The duration, when the stream is seekable (a duration and `BUFFERED`).
+    /// The duration, when the stream is seekable (a duration above 0 and `BUFFERED`; catt
+    /// tests the duration for truth, so 0 is not seekable).
     fn seekable(&self) -> Option<f64> {
         self.duration
-            .filter(|_| self.stream_type.as_deref() == Some("BUFFERED"))
+            .filter(|d| *d > 0.0 && self.stream_type.as_deref() == Some("BUFFERED"))
     }
 }
 
-/// Whether to ask the app for its media status: it speaks the media namespace, or lists none.
+/// Whether to ask the app for its media status: it lists the media namespace (catt's
+/// `_supports_google_media_namespace`; an app listing none is not asked).
 fn has_media(app: &AppInfo) -> bool {
-    app.namespaces.is_empty() || app.namespaces.iter().any(|n| n == NS_MEDIA)
+    app.namespaces.iter().any(|n| n == NS_MEDIA)
 }
 
 pub struct Controller {
@@ -247,13 +249,11 @@ impl Controller {
     }
 
     /// Stops the running app; nothing when none runs. `force` first launches `FORCE_STOP_APP`
-    /// and waits for it (a timeout is ignored), for devices that ignore a plain stop.
+    /// and waits for it, for devices that ignore a plain stop; like catt, the stop never waits on
+    /// that launch, so any launch failure is ignored.
     pub async fn stop(&self, force: bool) -> Result<(), ControllerError> {
         if force {
-            match self.client.launch(FORCE_STOP_APP).await {
-                Ok(_) | Err(CastError::Timeout) => {}
-                Err(e) => return Err(e.into()),
-            }
+            let _ = self.client.launch(FORCE_STOP_APP).await;
         }
         let status = self.client.receiver_status().await?;
         if let Some(app) = status.apps.first() {
@@ -281,7 +281,8 @@ impl Controller {
         Ok(())
     }
 
-    /// The receiver and its first app's media session (`None` with no app or no session).
+    /// The receiver and its first app's media session (`None` with no app, no session, or a
+    /// media status the app fails to give: the receiver half is still returned).
     pub async fn snapshot(&self) -> Result<Snapshot, ControllerError> {
         let ReceiverStatus {
             apps,
@@ -292,7 +293,12 @@ impl Controller {
         } = self.client.receiver_status().await?;
         let app = apps.into_iter().next();
         let media = match &app {
-            Some(a) if has_media(a) => self.client.media_status_json(&a.session).await?,
+            Some(a) if has_media(a) => self
+                .client
+                .media_status_json(&a.session)
+                .await
+                .ok()
+                .flatten(),
             _ => None,
         };
         let mut receiver = ReceiverInfo {

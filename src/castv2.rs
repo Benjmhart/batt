@@ -961,7 +961,8 @@ fn receiver_status(v: &Value) -> ReceiverStatus {
                 })
             })
             .collect(),
-        volume_level: s["volume"]["level"].as_f64().unwrap_or_default(),
+        // a status without a level reads as 1.0, as pychromecast does
+        volume_level: s["volume"]["level"].as_f64().unwrap_or(1.0),
         volume_muted: s["volume"]["muted"].as_bool().unwrap_or_default(),
         is_active_input: s["isActiveInput"].as_bool(),
         is_stand_by: s["isStandBy"].as_bool(),

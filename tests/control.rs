@@ -13,6 +13,7 @@ use batt::discovery::Device;
 use serde_json::{Value, json};
 use std::time::Duration;
 use support::dmr::{DmrState, FakeDmr, app, media};
+use support::fake_device::CastFake;
 
 const DMR_APP: &str = "CC1AD845";
 const GUARDED: &[&[&str]] = &[
@@ -111,6 +112,31 @@ async fn ac1_no_response() {
         e.to_string(),
         "Device \"127.0.0.1\" did not respond within 30 seconds"
     );
+    // the binary checks an IP first (17.3's probe), as catt's `get_cast` does (catt/discovery.py:151-154)
+    assert_eq!(
+        batt(port, &["pause"]).await,
+        (
+            1,
+            String::new(),
+            "Error: No device found at 127.0.0.1.\n".to_owned()
+        )
+    );
+
+    // completes TLS, then never answers the first GET_STATUS
+    let fake = CastFake::start().await;
+    let port = fake.addr().rsplit_once(':').unwrap().1.parse().unwrap();
+    tokio::spawn(async move {
+        let _held = fake.accept().await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+    let e = Controller::connect_with_timeout(&device(port), Duration::from_millis(300))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        e.to_string(),
+        "Device \"127.0.0.1\" did not respond within 30 seconds"
+    );
 
     // accepts TCP and stays silent, through the short timeout seam
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -146,17 +172,25 @@ async fn ac1_no_response() {
     );
 }
 
-async fn guards(state: DmrState, message: &str) {
+/// Each guarded command fails with `message`, sending only `GET_STATUS`, and on the media
+/// namespace only when `asks_media`.
+async fn guards(state: DmrState, message: &str, asks_media: bool) {
     let dmr = FakeDmr::start(state).await;
     for args in GUARDED {
         fails(&dmr, args, message).await;
-        assert!(types(&dmr).iter().all(|t| t == "GET_STATUS"), "{args:?}");
+        let sent = dmr.take();
+        assert!(
+            sent.iter().all(|(_, v)| v["type"] == "GET_STATUS"),
+            "{args:?}"
+        );
+        let media = sent.iter().any(|(ns, _)| ns == NS_MEDIA);
+        assert_eq!(media, asks_media, "{args:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac2_guard_no_app() {
-    guards(DmrState::default(), "Chromecast is inactive").await;
+    guards(DmrState::default(), "Chromecast is inactive", false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -168,19 +202,43 @@ async fn ac2_guard_backdrop() {
             ..DmrState::default()
         },
         "Chromecast is inactive",
+        false,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac2_guard_idle() {
-    let media = Some(media("IDLE", 0.0, Some(600.0), Some("BUFFERED")));
-    let state = DmrState {
-        apps: running(),
-        media,
-        ..DmrState::default()
-    };
-    guards(state, "Nothing is currently playing").await;
+    let mut no_state = media("PLAYING", 0.0, Some(600.0), Some("BUFFERED"));
+    no_state.as_object_mut().unwrap().remove("playerState");
+    let mut no_session = media("PLAYING", 0.0, Some(600.0), Some("BUFFERED"));
+    no_session.as_object_mut().unwrap().remove("mediaSessionId");
+    for m in [
+        media("IDLE", 0.0, Some(600.0), Some("BUFFERED")),
+        media("UNKNOWN", 0.0, Some(600.0), Some("BUFFERED")),
+        no_state,
+        no_session,
+    ] {
+        let state = DmrState {
+            apps: running(),
+            media: Some(m),
+            ..DmrState::default()
+        };
+        guards(state, "Nothing is currently playing", true).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac2_guard_app_without_media_namespace() {
+    // never asked for media status, even with a media status scripted
+    for namespaces in [&["urn:x-cast:x"][..], &[]] {
+        let state = DmrState {
+            apps: vec![app("ABCDEF12", "s-2", "t-2", namespaces)],
+            media: Some(media("PLAYING", 0.0, Some(600.0), Some("BUFFERED"))),
+            ..DmrState::default()
+        };
+        guards(state, "Nothing is currently playing", false).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -189,7 +247,7 @@ async fn ac2_guard_no_media() {
         apps: running(),
         ..DmrState::default()
     };
-    guards(state, "Nothing is currently playing").await;
+    guards(state, "Nothing is currently playing", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -238,6 +296,20 @@ async fn ac4_seeking() {
         assert_eq!(v["mediaSessionId"], 42, "{args:?}");
         assert_eq!(v["currentTime"].as_f64(), Some(to), "{args:?}");
     }
+    // sent as given, like catt: past the end and negative
+    for (args, to) in [
+        (&["seek", "700"][..], 700.0),
+        (&["seek", "--", "-5"], -5.0),
+        (&["rewind", "10"], 90.0),
+        (&["ffwd", "--", "-200"], 0.0),
+    ] {
+        ok(&dmr, args).await;
+        assert_eq!(
+            last(&dmr, NS_MEDIA)["currentTime"].as_f64(),
+            Some(to),
+            "{args:?}"
+        );
+    }
     dmr.state().media = Some(media("PLAYING", 10.0, Some(600.0), Some("BUFFERED")));
     ok(&dmr, &["rewind"]).await;
     assert_eq!(last(&dmr, NS_MEDIA)["currentTime"].as_f64(), Some(0.0));
@@ -245,6 +317,7 @@ async fn ac4_seeking() {
     for m in [
         media("PLAYING", 10.0, Some(600.0), Some("LIVE")),
         media("PLAYING", 10.0, None, Some("BUFFERED")),
+        media("PLAYING", 10.0, Some(0.0), Some("BUFFERED")),
     ] {
         dmr.state().media = Some(m);
         for args in [&["seek", "5"][..], &["ffwd"], &["rewind"]] {
@@ -286,6 +359,19 @@ async fn ac5_stop() {
     assert_eq!(
         (stop["type"].as_str(), stop["sessionId"].as_str()),
         (Some("STOP"), Some("launched-s"))
+    );
+
+    // the device refuses the launch: still stops the running app
+    *dmr.state() = DmrState {
+        apps: running(),
+        launch_fails: true,
+        ..DmrState::default()
+    };
+    ok(&dmr, &["stop", "-f"]).await;
+    let v = last(&dmr, NS_RECEIVER);
+    assert_eq!(
+        (v["type"].as_str(), v["sessionId"].as_str()),
+        (Some("STOP"), Some("s-1"))
     );
 }
 
@@ -356,7 +442,7 @@ async fn ac7_snapshot_and_library() {
         volume_muted: true,
         is_active_input: Some(true),
         is_stand_by: Some(false),
-        launch_adds: false,
+        ..DmrState::default()
     })
     .await;
     let c = Controller::connect(&device(dmr.port())).await.unwrap();
@@ -405,7 +491,17 @@ async fn ac7_snapshot_and_library() {
     assert_eq!((idle.receiver.app_id, idle.media), (None, None));
     assert!(dmr.take().iter().all(|(ns, _)| ns == NS_RECEIVER));
 
+    // an app without the media namespace: the receiver half, no media
+    dmr.state().apps = vec![app("ABCDEF12", "s-2", "t-2", &["urn:x-cast:x"])];
+    let other = c.snapshot().await.unwrap();
+    assert_eq!(
+        (other.receiver.session_id.as_deref(), other.media),
+        (Some("s-2"), None)
+    );
+    assert!(dmr.take().iter().all(|(ns, _)| ns == NS_RECEIVER));
+
     let client = c.client();
+    assert!(client.set_volume(f64::NAN).await.is_err());
     let r = client.set_volume(0.4).await.unwrap();
     assert_eq!((r.volume_level, r.volume_muted), (0.4, true));
     assert_eq!(last(&dmr, NS_RECEIVER)["volume"], json!({ "level": 0.4 }));

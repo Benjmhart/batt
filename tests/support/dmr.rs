@@ -3,7 +3,8 @@
 //! `FakeDmr`: a scripted Cast device over `CastFake` that answers every request itself (17.5).
 //! Its state (running apps, a raw media status of any shape, the receiver volume) can be changed
 //! between runs; every `(namespace, json)` it receives is recorded so tests assert on the wire.
-//! It serves any number of connections, one after another's handshake (the binary's TCP probe
+//! Media requests are answered only on a running app's transport, so a request sent anywhere
+//! else gets no reply. It serves any number of connections, one after another's handshake (the binary's TCP probe
 //! of an IP device is one: its TLS accept fails inside its own task, which is ignored).
 
 use super::fake_device::{CastFake, FakeConn};
@@ -23,6 +24,8 @@ pub struct DmrState {
     pub is_stand_by: Option<bool>,
     /// `LAUNCH` replaces the running apps with the launched one (else it never appears).
     pub launch_adds: bool,
+    /// `LAUNCH` gets a `LAUNCH_ERROR` reply.
+    pub launch_fails: bool,
 }
 
 type Received = Arc<Mutex<Vec<(String, Value)>>>;
@@ -48,8 +51,12 @@ impl FakeDmr {
             loop {
                 let f = Arc::clone(&fake);
                 // a connection that fails its handshake panics in `accept`: only that task ends
-                if let Ok(conn) = tokio::spawn(async move { f.accept().await }).await {
-                    tokio::spawn(serve(conn, Arc::clone(&state), Arc::clone(&received)));
+                match tokio::spawn(async move { f.accept().await }).await {
+                    Ok(conn) => {
+                        tokio::spawn(serve(conn, Arc::clone(&state), Arc::clone(&received)));
+                    }
+                    // a broken listener would fail every accept: never spin
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
                 }
             }
         });
@@ -89,6 +96,9 @@ async fn serve(mut conn: FakeConn, state: Arc<Mutex<DmrState>>, received: Receiv
         let id = &v["requestId"];
         let reply = match (m.namespace.as_str(), v["type"].as_str().unwrap_or_default()) {
             (NS_HEARTBEAT, "PING") => json!({ "type": "PONG" }),
+            (NS_RECEIVER, "LAUNCH") if state.lock().unwrap().launch_fails => {
+                json!({ "type": "LAUNCH_ERROR", "requestId": id, "reason": "NOT_FOUND" })
+            }
             (NS_RECEIVER, kind) => {
                 let mut s = state.lock().unwrap();
                 match kind {
@@ -110,7 +120,16 @@ async fn serve(mut conn: FakeConn, state: Arc<Mutex<DmrState>>, received: Receiv
                 receiver_status(id, &s)
             }
             (NS_MEDIA, _) => {
-                let media: Vec<Value> = state.lock().unwrap().media.iter().cloned().collect();
+                let s = state.lock().unwrap();
+                // only a running app answers, on its own transport (else no reply at all)
+                if !s
+                    .apps
+                    .iter()
+                    .any(|a| a["transportId"] == m.destination_id.as_str())
+                {
+                    continue;
+                }
+                let media: Vec<Value> = s.media.iter().cloned().collect();
                 json!({ "type": "MEDIA_STATUS", "requestId": id, "status": media })
             }
             _ => continue,

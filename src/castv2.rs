@@ -921,11 +921,21 @@ impl CastClient {
     /// The first entry of the app's `MEDIA_STATUS` with every field as sent; `None` when it lists
     /// no media session.
     pub async fn media_status_json(&self, app: &AppSession) -> Result<Option<Value>, CastError> {
+        self.media_json(app, json!({ "type": "GET_STATUS" })).await
+    }
+
+    /// Sends `body` on the app's media namespace and returns the reply's first `MEDIA_STATUS`
+    /// entry as sent, for media requests the typed calls do not cover (17.5's `SEEK` with
+    /// `resumeState`).
+    pub async fn media_json(
+        &self,
+        app: &AppSession,
+        body: Value,
+    ) -> Result<Option<Value>, CastError> {
         let t = &app.transport_id;
         let v = bounded(self.timeout, async {
             self.join(t).await?;
-            self.exchange(t, NS_MEDIA, json!({ "type": "GET_STATUS" }))
-                .await
+            self.exchange(t, NS_MEDIA, body).await
         })
         .await?;
         expect(&v, "MEDIA_STATUS")?;

@@ -276,6 +276,12 @@ async fn ac3_transport() {
             (Some(kind), Some(42))
         );
     }
+    // the id is read afresh each run
+    let mut other = media("PLAYING", 1.0, None, None);
+    other["mediaSessionId"] = 7.into();
+    dmr.state().media = Some(other);
+    ok(&dmr, &["pause"]).await;
+    assert_eq!(last(&dmr, NS_MEDIA)["mediaSessionId"], 7);
     dmr.state().media = Some(media("LOADING", 1.0, None, None));
     fails(&dmr, &["play_toggle"], "Invalid or undefined state type").await;
     assert!(types(&dmr).iter().all(|t| t == "GET_STATUS"));
@@ -288,15 +294,17 @@ async fn ac4_seeking() {
         (&["seek", "90"][..], 90.0),
         (&["ffwd"], 130.0),
         (&["ffwd", "1:30"], 190.0),
-        (&["skip"], 600.0),
+        (&["skip"], 595.0),
     ] {
         ok(&dmr, args).await;
         let v = last(&dmr, NS_MEDIA);
         assert_eq!(v["type"], "SEEK", "{args:?}");
         assert_eq!(v["mediaSessionId"], 42, "{args:?}");
         assert_eq!(v["currentTime"].as_f64(), Some(to), "{args:?}");
+        assert_eq!(v["resumeState"], "PLAYBACK_START", "{args:?}");
     }
-    // sent as given, like catt: past the end and negative
+    // `seek` sends the time as given, like catt (past the end, negative); `rewind` and `ffwd`
+    // clamp at 0 (a deviation: catt does not clamp)
     for (args, to) in [
         (&["seek", "700"][..], 700.0),
         (&["seek", "--", "-5"], -5.0),
@@ -313,6 +321,14 @@ async fn ac4_seeking() {
     dmr.state().media = Some(media("PLAYING", 10.0, Some(600.0), Some("BUFFERED")));
     ok(&dmr, &["rewind"]).await;
     assert_eq!(last(&dmr, NS_MEDIA)["currentTime"].as_f64(), Some(0.0));
+
+    // pychromecast's `skip`: 5 s before the end in whole seconds; under 5 s, nothing and no error
+    dmr.state().media = Some(media("PLAYING", 1.0, Some(600.7), Some("BUFFERED")));
+    ok(&dmr, &["skip"]).await;
+    assert_eq!(last(&dmr, NS_MEDIA)["currentTime"].as_f64(), Some(595.0));
+    dmr.state().media = Some(media("PLAYING", 1.0, Some(4.9), Some("BUFFERED")));
+    ok(&dmr, &["skip"]).await;
+    assert!(types(&dmr).iter().all(|t| t == "GET_STATUS"));
 
     for m in [
         media("PLAYING", 10.0, Some(600.0), Some("LIVE")),
@@ -502,6 +518,10 @@ async fn ac7_snapshot_and_library() {
 
     let client = c.client();
     assert!(client.set_volume(f64::NAN).await.is_err());
+    for (asked, sent) in [(1.5, 1.0), (-0.2, 0.0)] {
+        client.set_volume(asked).await.unwrap();
+        assert_eq!(last(&dmr, NS_RECEIVER)["volume"], json!({ "level": sent }));
+    }
     let r = client.set_volume(0.4).await.unwrap();
     assert_eq!((r.volume_level, r.volume_muted), (0.4, true));
     assert_eq!(last(&dmr, NS_RECEIVER)["volume"], json!({ "level": 0.4 }));
@@ -513,4 +533,40 @@ async fn ac7_snapshot_and_library() {
     assert_eq!(r.apps[0].session.transport_id, "t-1");
     assert_eq!(r.apps[0].namespaces, vec![NS_MEDIA.to_owned()]);
     assert_eq!(r.volume_level, 0.4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac7_snapshot_when_media_fails_and_volume_defaults() {
+    // the app lists the media namespace but never answers: the receiver half, no media
+    let dmr = FakeDmr::start(DmrState {
+        apps: running(),
+        media: Some(media("PLAYING", 1.0, Some(600.0), Some("BUFFERED"))),
+        volume_level: 0.3,
+        media_silent: true,
+        ..DmrState::default()
+    })
+    .await;
+    let t = Duration::from_millis(500);
+    let c = Controller::connect_with_timeout(&device(dmr.port()), t)
+        .await
+        .unwrap();
+    let s = c.snapshot().await.unwrap();
+    assert_eq!(
+        (
+            s.receiver.session_id.as_deref(),
+            s.receiver.volume_level,
+            s.media
+        ),
+        (Some("s-1"), 0.3, None)
+    );
+    assert!(dmr.take().iter().any(|(ns, _)| ns == NS_MEDIA));
+
+    // a status without `volume.level` reads 1.0 (pychromecast's default); `volumeup` stays at 1.0
+    dmr.state().no_volume_level = true;
+    assert_eq!(
+        c.client().receiver_status().await.unwrap().volume_level,
+        1.0
+    );
+    ok(&dmr, &["volumeup"]).await;
+    assert_eq!(last(&dmr, NS_RECEIVER)["volume"], json!({ "level": 1.0 }));
 }

@@ -210,47 +210,54 @@ impl Controller {
         Ok(())
     }
 
-    /// Seeks to `to(current_time, duration)` when the stream is seekable.
+    /// Seeks to `to(current_time, duration)` when the stream is seekable (`None`: sends nothing).
+    /// Like pychromecast, the `SEEK` asks for `resumeState: PLAYBACK_START`, so a paused item
+    /// plays on (17.2's `CastClient::seek` sends no `resumeState`).
     async fn seek_with(
         &self,
         not_seekable: ControllerError,
-        to: impl Fn(f64, f64) -> f64,
+        to: impl Fn(f64, f64) -> Option<f64>,
     ) -> Result<(), ControllerError> {
         let (app, id, m) = self.playing().await?;
         let duration = m.seekable().ok_or(not_seekable)?;
-        let at = to(m.current_time.unwrap_or_default(), duration);
-        self.client.seek(&app, id, at).await?;
+        if let Some(at) = to(m.current_time.unwrap_or_default(), duration) {
+            let body = serde_json::json!({ "type": "SEEK", "mediaSessionId": id,
+                "currentTime": at, "resumeState": "PLAYBACK_START" });
+            self.client.media_json(&app, body).await?;
+        }
         Ok(())
     }
 
     /// Seeks to `seconds` as given: catt sends a negative or past-the-end time as it is, and the
     /// device decides.
     pub async fn seek(&self, seconds: i64) -> Result<(), ControllerError> {
-        self.seek_with(ControllerError::NotSeekable, |_, _| seconds as f64)
+        self.seek_with(ControllerError::NotSeekable, |_, _| Some(seconds as f64))
             .await
     }
 
-    /// Seeks `seconds` forward, never before 0 (a negative `seconds` goes back).
+    /// Seeks `seconds` forward, never before 0 (a negative `seconds` goes back; catt does not
+    /// clamp).
     pub async fn ffwd(&self, seconds: i64) -> Result<(), ControllerError> {
-        let to = |now: f64, _| (now + seconds as f64).max(0.0);
+        let to = |now: f64, _| Some((now + seconds as f64).max(0.0));
         self.seek_with(ControllerError::NotSeekable, to).await
     }
 
     /// Seeks `seconds` back, clamped at 0 (catt does not clamp).
     pub async fn rewind(&self, seconds: i64) -> Result<(), ControllerError> {
-        let to = |now: f64, _| (now - seconds as f64).max(0.0);
+        let to = |now: f64, _| Some((now - seconds as f64).max(0.0));
         self.seek_with(ControllerError::NotSeekable, to).await
     }
 
-    /// Seeks to the end of the current item.
+    /// Skips to 5 s before the end (whole seconds), as pychromecast's `skip` (catt's); an item
+    /// shorter than 5 s is left alone, without an error.
     pub async fn skip(&self) -> Result<(), ControllerError> {
-        self.seek_with(ControllerError::NotSkippable, |_, end| end)
-            .await
+        let to = |_, end: f64| (end >= 5.0).then(|| end.trunc() - 5.0);
+        self.seek_with(ControllerError::NotSkippable, to).await
     }
 
     /// Stops the running app; nothing when none runs. `force` first launches `FORCE_STOP_APP`
-    /// and waits for it, for devices that ignore a plain stop; like catt, the stop never waits on
-    /// that launch, so any launch failure is ignored.
+    /// and waits for it, up to the client timeout (30 s in the binary, as catt), for devices that
+    /// ignore a plain stop; then it stops whatever runs, whatever the launch gave.
     pub async fn stop(&self, force: bool) -> Result<(), ControllerError> {
         if force {
             let _ = self.client.launch(FORCE_STOP_APP).await;

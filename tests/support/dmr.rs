@@ -26,6 +26,10 @@ pub struct DmrState {
     pub launch_adds: bool,
     /// `LAUNCH` gets a `LAUNCH_ERROR` reply.
     pub launch_fails: bool,
+    /// Media requests get no reply at all.
+    pub media_silent: bool,
+    /// `RECEIVER_STATUS` leaves out `volume.level`.
+    pub no_volume_level: bool,
 }
 
 type Received = Arc<Mutex<Vec<(String, Value)>>>;
@@ -122,10 +126,11 @@ async fn serve(mut conn: FakeConn, state: Arc<Mutex<DmrState>>, received: Receiv
             (NS_MEDIA, _) => {
                 let s = state.lock().unwrap();
                 // only a running app answers, on its own transport (else no reply at all)
-                if !s
-                    .apps
-                    .iter()
-                    .any(|a| a["transportId"] == m.destination_id.as_str())
+                if s.media_silent
+                    || !s
+                        .apps
+                        .iter()
+                        .any(|a| a["transportId"] == m.destination_id.as_str())
                 {
                     continue;
                 }
@@ -143,6 +148,9 @@ fn receiver_status(id: &Value, s: &DmrState) -> Value {
         "applications": s.apps,
         "volume": { "level": s.volume_level, "muted": s.volume_muted },
     });
+    if s.no_volume_level {
+        status["volume"].as_object_mut().unwrap().remove("level");
+    }
     if let Some(b) = s.is_active_input {
         status["isActiveInput"] = b.into();
     }

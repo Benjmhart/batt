@@ -464,7 +464,9 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, CastError> {
 }
 
 /// One TLS connection to one Cast device. Dropping it closes the connection once the writer
-/// has sent what is already queued (a `send` that returned `Ok` is not lost).
+/// has sent what is already queued (a `send` that returned `Ok` is not lost). `Ok` means
+/// queued, not delivered: if the connection closes meanwhile (the device hangs up, a bad
+/// frame), a queued message is dropped.
 pub struct CastClient {
     shared: Arc<Shared>,
     out: mpsc::Sender<CastMessage>,
@@ -642,7 +644,8 @@ impl CastClient {
     /// Returns `app_id`'s session: the running one without a `LAUNCH`, else launches it and
     /// waits until a `RECEIVER_STATUS` lists it. One deadline (the client's timeout) bounds the
     /// first status, the `LAUNCH` and every poll. Callers serialize `launch` of one app: two
-    /// overlapping calls would both send `LAUNCH`.
+    /// overlapping calls would both send `LAUNCH`. A `Timeout` does not mean nothing happened:
+    /// the `LAUNCH` may have gone out and the app may still start.
     pub async fn launch(&self, app_id: &str) -> Result<AppSession, CastError> {
         let deadline = Instant::now() + self.timeout;
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -702,7 +705,8 @@ impl CastClient {
         Ok(media_status(&v))
     }
 
-    /// Loads `req` into the app; `None` when the reply lists no media session.
+    /// Loads `req` into the app; `None` when the reply lists no media session. A `Timeout`
+    /// does not mean the `LOAD` was not sent: retrying it may load twice.
     pub async fn load(
         &self,
         app: &AppSession,
@@ -813,7 +817,8 @@ impl CastClient {
         .await
     }
 
-    /// Incoming JSON messages on `namespaces` that answer no request. The stream ends when
+    /// Incoming JSON messages on `namespaces` that answer no waiting request (a reply that
+    /// comes after its request timed out or was dropped arrives here too). The stream ends when
     /// the connection closes; a subscriber that falls `QUEUE` messages behind loses messages.
     pub fn subscribe(&self, namespaces: &[&str]) -> mpsc::Receiver<Incoming> {
         let (tx, rx) = mpsc::channel(QUEUE);

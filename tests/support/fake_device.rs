@@ -77,8 +77,12 @@ impl FakeConn {
     pub async fn recv(&mut self) -> Option<CastMessage> {
         let m = tokio::time::timeout(WAIT, castv2::read_frame(&mut self.stream))
             .await
-            .expect("the client sent nothing")
-            .ok()?;
+            .expect("the client sent nothing");
+        // only a hang-up is "closed": a malformed client frame fails the test
+        let m = match m {
+            Err(castv2::CastError::Gone) => return None,
+            r => r.expect("the client sent a malformed frame"),
+        };
         self.sent.push(m.clone());
         Some(m)
     }

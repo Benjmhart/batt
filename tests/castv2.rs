@@ -1079,3 +1079,9 @@ fn the_module_prints_nothing_and_is_not_castiron_specific() {
         "src/castv2.rs names castiron"
     );
 }
+
+#[test]
+fn the_production_ping_interval_is_5_s() {
+    // AC1: "a ping every 5 s"; every other test pings through `connect_with`
+    assert_eq!(castv2::PING_INTERVAL, Duration::from_secs(5));
+}

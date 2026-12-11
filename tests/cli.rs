@@ -13,7 +13,7 @@ fn code(args: &[&str]) -> i32 {
     batt(args).status.code().unwrap()
 }
 
-/// Every catt command with every flag, long and short. All parse, so each reaches its stub.
+/// Every stub command with every flag, long and short. All parse, so each reaches its stub.
 const PARSES: &[&[&str]] = &[
     &[
         "cast",
@@ -102,9 +102,6 @@ const PARSES: &[&[&str]] = &[
     &["info"],
     &["info", "-j"],
     &["info", "--json-output"],
-    &["scan"],
-    &["scan", "-j"],
-    &["scan", "--json-output"],
     &["save"],
     &["save", "s.json"],
     &["restore"],
@@ -123,6 +120,9 @@ const PARSES: &[&[&str]] = &[
     &["-d", "Den TV", "pause"],
     &["--device", "192.168.1.68", "volume", "5"],
 ];
+
+/// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
+const IMPLEMENTED: &[&[&str]] = &[&["scan"], &["scan", "-j"], &["scan", "--json-output"]];
 
 /// Every catt command name, for the compat-table check.
 const COMMANDS: &[&str] = &[
@@ -170,9 +170,18 @@ fn every_command_and_flag_parses_to_its_stub() {
     }
     for cmd in COMMANDS {
         assert!(
-            PARSES.iter().any(|a| a.contains(cmd)),
+            PARSES.iter().chain(IMPLEMENTED).any(|a| a.contains(cmd)),
             "{cmd} missing from PARSES"
         );
+    }
+}
+
+#[test]
+fn implemented_commands_parse_with_help() {
+    for args in IMPLEMENTED {
+        let out = batt(&[args, &["--help"][..]].concat());
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(!out.stdout.is_empty(), "{args:?}");
     }
 }
 
@@ -206,6 +215,8 @@ fn usage_errors_exit_2_on_stderr() {
         &["subs", "x"],
         &["-d", "X"],
         &["--version", "nosuch"],
+        &["scan", "--nosuch"],
+        &["scan", "extra"],
     ];
     for args in cases {
         let out = batt(args);

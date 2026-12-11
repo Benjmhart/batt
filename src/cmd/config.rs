@@ -1,8 +1,37 @@
 //! write_config, set_default, del_default, set_alias, del_alias (17.4).
 
-use super::{Global, UserError};
+use super::{Global, UserError, select_device};
 use crate::cli::ConfigCommand;
+use batt::config::{self, ConfigError};
+use batt::discovery;
 
-pub fn run(_global: &Global, _args: &ConfigCommand) -> Result<(), UserError> {
-    Err(UserError::not_implemented())
+impl From<ConfigError> for UserError {
+    fn from(err: ConfigError) -> Self {
+        Self(err.to_string())
+    }
+}
+
+pub fn run(global: &Global, args: &ConfigCommand) -> Result<(), UserError> {
+    // catt reads the config before any command, so a broken file fails every one.
+    let path = config::config_path()?;
+    let selected = select_device(global)?;
+    let selected = selected.as_deref();
+    let from_cli = global.device.is_some();
+    let ip_up = |ip: &str| {
+        let port = discovery::port_from_env(std::env::var("BATT_CAST_PORT").ok().as_deref());
+        discovery::probe_ip(ip, port, discovery::PROBE_TIMEOUT).is_ok()
+    };
+    let browse = || discovery::browse(discovery::BROWSE_WAIT);
+    let result = match args {
+        ConfigCommand::WriteConfig => Err(ConfigError::Deprecated),
+        ConfigCommand::SetDefault => {
+            config::set_default_in(&path, selected, from_cli, &ip_up, &browse)
+        }
+        ConfigCommand::DelDefault => config::del_default_in(&path),
+        ConfigCommand::SetAlias { name } => {
+            config::set_alias_in(&path, name, selected, from_cli, &ip_up, &browse)
+        }
+        ConfigCommand::DelAlias => config::del_alias_in(&path, selected, from_cli, &ip_up, &browse),
+    };
+    Ok(result?)
 }

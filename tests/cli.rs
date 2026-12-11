@@ -112,17 +112,22 @@ const PARSES: &[&[&str]] = &[
     &["subs", "--off"],
     &["subs", "-l"],
     &["subs", "--list"],
-    &["write_config"],
-    &["set_default"],
-    &["del_default"],
-    &["set_alias", "den"],
-    &["del_alias"],
     &["-d", "Den TV", "pause"],
     &["--device", "192.168.1.68", "volume", "5"],
 ];
 
 /// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
-const IMPLEMENTED: &[&[&str]] = &[&["scan"], &["scan", "-j"], &["scan", "--json-output"]];
+const IMPLEMENTED: &[&[&str]] = &[
+    &["scan"],
+    &["scan", "-j"],
+    &["scan", "--json-output"],
+    &["write_config"],
+    &["set_default"],
+    &["del_default"],
+    &["set_alias", "den"],
+    &["del_alias"],
+    &["-d", "Den TV", "set_default"],
+];
 
 /// Every catt command name, for the compat-table check.
 const COMMANDS: &[&str] = &[

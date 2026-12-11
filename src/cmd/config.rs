@@ -16,7 +16,8 @@ pub fn run(global: &Global, args: &ConfigCommand) -> Result<(), UserError> {
     let path = config::config_path()?;
     let selected = select_device(global)?;
     let selected = selected.as_deref();
-    let from_cli = global.device.is_some();
+    // catt's `bool(device)`: an empty `-d` is no device (main also drops it).
+    let from_cli = global.device.as_deref().is_some_and(|d| !d.is_empty());
     let ip_up = |ip: &str| {
         let port = discovery::port_from_env(std::env::var("BATT_CAST_PORT").ok().as_deref());
         discovery::probe_ip(ip, port, discovery::PROBE_TIMEOUT).is_ok()

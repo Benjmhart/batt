@@ -88,6 +88,10 @@ fn ac1_paths() {
         Some(PathBuf::from("/h/catt"))
     );
     assert_eq!(config_dir_windows(None, None), None);
+    assert_eq!(
+        config_dir_windows(Some("".into()), home()),
+        Some(PathBuf::from("/h/catt"))
+    );
 }
 
 #[test]
@@ -165,6 +169,27 @@ fn ac3_write_text_and_round_trip() {
     assert_eq!(
         read(&path),
         "[options]\n\n[aliases]\nkitchen = 192.168.1.50\n\n"
+    );
+    // `%` is written as configparser's `%%` and read back as `%`; the temp file is gone.
+    set_alias_in(&path, "tv", Some("Den TV 2"), true, &ip_up, &|| {
+        Ok(vec![dev("Den TV 2"), dev("TV 100%")])
+    })
+    .unwrap();
+    set_default_in(&path, Some("TV 100%"), true, &ip_up, &|| {
+        Ok(vec![dev("TV 100%")])
+    })
+    .unwrap();
+    assert_eq!(
+        read(&path),
+        "[options]\ndevice = TV 100%%\n\n[aliases]\nkitchen = 192.168.1.50\ntv = Den TV 2\n\n"
+    );
+    assert_eq!(
+        Config::load(&path).unwrap().get("options", "device"),
+        Some("TV 100%")
+    );
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        1
     );
     // Comments are not kept, as catt.
     let (_dir, path) = cfg_file("# mine\n[options]\ndevice = X\n");
@@ -320,6 +345,21 @@ fn ac6_deletes() {
         msg(del_alias_in(&path, Some("Kitchen"), true, &ip_up, &browse)),
         "No alias exists for \"Kitchen\", so none deleted"
     );
+    // The device must exist, as for set_alias.
+    assert_eq!(
+        msg(del_alias_in(&path, Some("Attic"), true, &ip_up, &browse)),
+        "Specified device \"Attic\" not found"
+    );
+    assert_eq!(
+        msg(del_alias_in(
+            &path,
+            Some("192.168.1.9"),
+            true,
+            &ip_up,
+            &browse
+        )),
+        "No device found at 192.168.1.9"
+    );
     // The alias value is matched exactly.
     assert_eq!(
         msg(del_alias_in(
@@ -386,19 +426,51 @@ fn ac6_binary_errors() {
     // Nothing was written by a failed command.
     assert!(std::fs::read_dir(home).unwrap().next().is_none());
 
-    // The config default is found through XDG_CONFIG_HOME, and does not count as -d.
+    // The config default is found through XDG_CONFIG_HOME, and does not count as -d, empty or not.
     std::fs::create_dir_all(home.join("catt")).unwrap();
     std::fs::write(home.join("catt/catt.cfg"), "[options]\ndevice = Den TV 2\n").unwrap();
-    let (code, _, err) = batt(home, &["set_alias", "den"]);
-    assert_eq!(code, 1);
-    assert_eq!(
-        err,
-        "Error: No device specified. Use: batt -d <device> <command>.\n"
-    );
+    for args in [&["set_alias", "den"][..], &["-d", "", "set_alias", "den"]] {
+        let (code, _, err) = batt(home, args);
+        assert_eq!(code, 1, "{args:?}");
+        assert_eq!(
+            err,
+            "Error: No device specified. Use: batt -d <device> <command>.\n"
+        );
+    }
     // A config file batt cannot read fails the command; it is left as it was.
     std::fs::write(home.join("catt/catt.cfg"), "junk\n").unwrap();
     let (code, _, err) = batt(home, &["del_default"]);
     assert_eq!(code, 1);
-    assert!(err.starts_with("Error: config file line 1:"), "{err}");
+    assert!(err.contains("catt.cfg: config file line 1:"), "{err}");
     assert_eq!(read(&home.join("catt/catt.cfg")), "junk\n");
+}
+
+/// `-d ALIAS` reaches the config commands resolved: an alias to an IP, probed on a local listener.
+#[test]
+fn ac5_binary_alias_resolves() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    std::fs::create_dir_all(home.join("catt")).unwrap();
+    let cfg = home.join("catt/catt.cfg");
+    std::fs::write(&cfg, "[aliases]\nden = 127.0.0.1\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_batt"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", home)
+            .env("HOME", home)
+            .env("APPDATA", home)
+            .env("BATT_CAST_PORT", &port)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), out.stdout, out.stderr)
+    };
+    assert_eq!(run(&["-d", "DEN", "set_default"]), (0, vec![], vec![]));
+    assert_eq!(
+        read(&cfg),
+        "[aliases]\nden = 127.0.0.1\n\n[options]\ndevice = 127.0.0.1\n\n"
+    );
+    assert_eq!(run(&["-d", "den", "del_alias"]), (0, vec![], vec![]));
+    assert_eq!(read(&cfg), "[aliases]\n\n[options]\ndevice = 127.0.0.1\n\n");
 }

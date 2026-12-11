@@ -145,7 +145,9 @@ impl Config {
             if keys.iter().any(|(k, _)| *k == key) {
                 return Err(err("key repeated in its section"));
             }
-            keys.push((key, trimmed[sep + 1..].trim().to_owned()));
+            // configparser's interpolation reads `%%` as `%` (catt uses BasicInterpolation).
+            // ponytail: `%(name)s` references are kept as text; catt.cfg never has one.
+            keys.push((key, trimmed[sep + 1..].trim().replace("%%", "%")));
             open_key = Some(indent);
         }
         let mut config = Self { sections };
@@ -158,7 +160,11 @@ impl Config {
     /// Reads `path`; a missing file (or folder) is an empty config.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text),
+            // A parse error names the file, so the user knows which one to fix.
+            Ok(text) => Self::parse(&text).map_err(|e| ConfigError::Io {
+                path: path.to_owned(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()),
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::parse(""),
             Err(source) => Err(ConfigError::Io {
                 path: path.to_owned(),
@@ -174,7 +180,8 @@ impl Config {
         for (name, keys) in &self.sections {
             out.push_str(&format!("[{name}]\n"));
             for (key, value) in keys {
-                out.push_str(&format!("{key} = {}\n", value.replace('\n', "\n\t")));
+                let value = value.replace('%', "%%").replace('\n', "\n\t");
+                out.push_str(&format!("{key} = {value}\n"));
             }
             out.push('\n');
         }
@@ -196,8 +203,18 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io)?;
         }
-        // In place, as catt: a symlinked catt.cfg (a dotfiles repo) stays a symlink.
-        std::fs::write(path, text).map_err(io)
+        // A temp file renamed over the old one, so an interrupted write never leaves a truncated
+        // file. The link's target is replaced, so a symlinked catt.cfg (a dotfiles repo) stays one.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let mut tmp = target.clone().into_os_string();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let written =
+            write_synced(&tmp, &text, &target).and_then(|()| std::fs::rename(&tmp, &target));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written.map_err(io)
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
@@ -253,6 +270,17 @@ impl Config {
     }
 }
 
+/// Writes and flushes `text` to `tmp`, with `like`'s permissions when it exists.
+fn write_synced(tmp: &Path, text: &str, like: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(tmp)?;
+    file.write_all(text.as_bytes())?;
+    if let Ok(meta) = std::fs::metadata(like) {
+        file.set_permissions(meta.permissions())?;
+    }
+    file.sync_all()
+}
+
 /// catt's `-d` order: the flag, else the config default (an empty one is none); an IP passes
 /// through, anything else goes through the aliases (looked up lowercased), else is used as typed.
 pub fn resolve(flag: Option<&str>, config: &Config) -> Option<String> {
@@ -304,8 +332,9 @@ pub fn set_default_in(
     ip_up: IpCheck,
     browse: Browse,
 ) -> Result<(), ConfigError> {
-    let mut config = Config::load(path)?;
+    // The device is checked first, so a slow browse does not hold a stale copy of the file.
     let device = device_from_cli(selected, from_cli, ip_up, browse)?;
+    let mut config = Config::load(path)?;
     config.set(OPTIONS, "device", &device);
     config.save(path)
 }
@@ -328,8 +357,9 @@ pub fn set_alias_in(
     ip_up: IpCheck,
     browse: Browse,
 ) -> Result<(), ConfigError> {
-    let mut config = Config::load(path)?;
+    // The device is checked first, so a slow browse does not hold a stale copy of the file.
     let device = device_from_cli(selected, from_cli, ip_up, browse)?;
+    let mut config = Config::load(path)?;
     if let Some(old) = config.alias_of(&device) {
         config.remove(ALIASES, &old);
     }
@@ -345,8 +375,9 @@ pub fn del_alias_in(
     ip_up: IpCheck,
     browse: Browse,
 ) -> Result<(), ConfigError> {
-    let mut config = Config::load(path)?;
+    // The device is checked first, so a slow browse does not hold a stale copy of the file.
     let device = device_from_cli(selected, from_cli, ip_up, browse)?;
+    let mut config = Config::load(path)?;
     let alias = config
         .alias_of(&device)
         .ok_or_else(|| ConfigError::NoAlias(device.clone()))?;

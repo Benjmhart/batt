@@ -35,7 +35,12 @@ impl UserError {
 /// `None`: neither is set (the command then takes the first device found). An unreadable config is
 /// an error, as in catt, rather than a silent fall back to some other device.
 pub fn select_device(global: &Global) -> Result<Option<String>, UserError> {
-    let config = batt::config::Config::load(&batt::config::config_path()?)?;
+    use batt::config::{Config, config_path};
+    // No home folder means no config file (catt's expanduser never fails), so `-d <ip>` still works.
+    let config = match config_path() {
+        Ok(path) => Config::load(&path)?,
+        Err(_) => Config::parse("")?,
+    };
     Ok(batt::config::resolve(global.device.as_deref(), &config))
 }
 

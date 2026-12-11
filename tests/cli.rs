@@ -74,10 +74,6 @@ const PARSES: &[&[&str]] = &[
     &["add", "http://h/a", "--play-next"],
     &["remove", "http://h/a"],
     &["clear"],
-    &["status"],
-    &["info"],
-    &["info", "-j"],
-    &["info", "--json-output"],
     &["save"],
     &["save", "s.json"],
     &["restore"],
@@ -127,6 +123,11 @@ const IMPLEMENTED: &[&[&str]] = &[
     &["volumemute", "1"],
     &["-d", "Den TV", "pause"],
     &["--device", "192.168.1.68", "volume", "5"],
+    &["status"],
+    &["info"],
+    &["info", "-j"],
+    &["info", "--json-output"],
+    &["-d", "Den TV", "info", "-j"],
 ];
 
 /// Every catt command name, for the compat-table check.

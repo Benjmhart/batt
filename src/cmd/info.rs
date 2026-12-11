@@ -3,7 +3,9 @@
 use super::{Global, UserError, select_device};
 use crate::cli::InfoCommand;
 use batt::castv2::{NS_MEDIA, ReceiverStatus};
-use batt::controller::{BACKDROP_APP, Controller, ControllerError, Snapshot};
+use batt::controller::{
+    BACKDROP_APP, Controller, ControllerError, MediaInfo, ReceiverInfo, Snapshot,
+};
 use batt::discovery::{self, DiscoveryError, Json, json_pretty};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -30,6 +32,9 @@ enum Failure {
     Control(#[from] ControllerError),
     #[error(transparent)]
     Runtime(std::io::Error),
+    /// Any media status failure: pychromecast just never hears one (catt/controllers.py:47-49).
+    #[error("Waiting for media status timed out after 30 seconds")]
+    MediaStatus,
 }
 
 impl Failure {
@@ -42,6 +47,7 @@ impl Failure {
             self,
             Failure::Find(NoDevices | NotFound(_) | NoDeviceAt(_))
                 | Failure::Control(ControllerError::NoResponse(_) | ControllerError::Cast(_))
+                | Failure::MediaStatus
         )
     }
 }
@@ -55,12 +61,8 @@ fn fetch(desc: Option<&str>, args: &InfoCommand) -> Result<String, Failure> {
         .map_err(Failure::Runtime)?;
     rt.block_on(async {
         let c = Controller::connect(&device).await?;
-        let json_output = match args {
-            InfoCommand::Status => return Ok(format_status(&c.snapshot().await?)),
-            InfoCommand::Info { json_output } => *json_output,
-        };
-        // catt's `info` waits for the app's media status and fails without one
-        // (catt/controllers.py:350-365); an app without the media namespace is not asked.
+        // catt's `status` and `info` both wait for the app's media status and fail when none
+        // arrives (catt/controllers.py:350-365); an app without the media namespace is not asked.
         let r = c
             .client()
             .receiver_status()
@@ -71,8 +73,12 @@ fn fetch(desc: Option<&str>, args: &InfoCommand) -> Result<String, Failure> {
                 .client()
                 .media_status_json(&a.session)
                 .await
-                .map_err(ControllerError::Cast)?,
+                .map_err(|_| Failure::MediaStatus)?,
             _ => None,
+        };
+        let json_output = match args {
+            InfoCommand::Status => return Ok(format_status(&snapshot(r, media.as_ref()))),
+            InfoCommand::Info { json_output } => *json_output,
         };
         let pairs = info_pairs(&r, media.as_ref());
         Ok(match json_output {
@@ -93,6 +99,31 @@ fn fetch(desc: Option<&str>, args: &InfoCommand) -> Result<String, Failure> {
     })
 }
 
+/// `Controller::snapshot`'s value from statuses already read (`snapshot` itself drops a failed
+/// media status, which `status` must not; `save`, 17.11, keeps it lenient).
+fn snapshot(r: ReceiverStatus, media: Option<&Value>) -> Snapshot {
+    let mut receiver = ReceiverInfo {
+        is_active_input: r.is_active_input,
+        is_stand_by: r.is_stand_by,
+        volume_level: r.volume_level,
+        volume_muted: r.volume_muted,
+        ..ReceiverInfo::default()
+    };
+    if let Some(a) = r.apps.into_iter().next() {
+        receiver.app_id = Some(a.session.app_id);
+        receiver.session_id = Some(a.session.session_id);
+        receiver.transport_id = Some(a.session.transport_id);
+        receiver.display_name = a.display_name;
+        receiver.status_text = a.status_text;
+        receiver.icon_url = a.icon_url;
+        receiver.namespaces = a.namespaces;
+    }
+    Snapshot {
+        receiver,
+        media: media.map(MediaInfo::from_json),
+    }
+}
+
 /// catt's `status` text, without the final newline (catt/controllers.py:398-422 printed by
 /// catt/util.py:21-54). `save` (17.11) prints it too.
 pub fn format_status(s: &Snapshot) -> String {
@@ -100,7 +131,7 @@ pub fn format_status(s: &Snapshot) -> String {
     // idle: no app, the backdrop, or an IDLE/UNKNOWN player (catt/controllers.py:448-462); an app
     // without the media namespace has no media status, so it prints the same as idle
     let active = r.app_id.as_deref().is_some_and(|a| a != BACKDROP_APP);
-    let playing = |m: &&batt::controller::MediaInfo| {
+    let playing = |m: &&MediaInfo| {
         active && !matches!(m.player_state.as_deref(), None | Some("IDLE" | "UNKNOWN"))
     };
     let mut lines = Vec::new();

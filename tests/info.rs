@@ -135,6 +135,13 @@ async fn ac2_number_rules() {
             .await
             .ends_with("Volume: 30\nVolume muted: False\n")
     );
+    // round(0.125, 2) is 0.12 (an exact half rounds to even): 12, where `.round()` gives 13
+    d.state().volume_level = 0.125;
+    assert!(
+        status(&d)
+            .await
+            .ends_with("Volume: 12\nVolume muted: False\n")
+    );
     d.state().volume_level = 0.29;
 
     // progress truncated, not rounded (66.67%); an empty title and episode 0 print nothing
@@ -301,4 +308,27 @@ async fn ac6_status_failures() {
         batt(hangup_port(), &["status"]).await,
         (1, String::new(), no_response.to_owned())
     );
+}
+
+/// An app that never answers the media GET_STATUS: catt's `status` and `info` fail after 30 s
+/// with its own text (catt/controllers.py:47-49, 350-365); `info -j` prints `{}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_status_silent() {
+    let d = FakeDmr::start(DmrState {
+        apps: running(),
+        media: Some(entry("PLAYING", 1.0, mp4("T"))),
+        media_silent: true,
+        ..DmrState::default()
+    })
+    .await;
+    let timed_out = "Error: Waiting for media status timed out after 30 seconds.\n";
+    let failed = (1, String::new(), timed_out.to_owned());
+    let (status, info, json) = tokio::join!(
+        batt(d.port(), &["status"]),
+        batt(d.port(), &["info"]),
+        batt(d.port(), &["info", "-j"])
+    );
+    assert_eq!(status, failed);
+    assert_eq!(info, failed);
+    assert_eq!(json, (0, "{}\n".to_owned(), String::new()));
 }

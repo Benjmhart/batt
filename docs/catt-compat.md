@@ -16,11 +16,11 @@ and per flag. Line numbers are `catt/cli.py` at that commit.
 |---|---|---|---|---|---|---|
 | `-d/--device NAME_OR_IP` | device by name, alias or IP; before the command only; else the config default (`:161`, `:168-173`) | same; `-d` after the command is a usage error | 2 if misplaced | 17.4 | | parses |
 | `-h/--help` | help, exit 0, global or per command (`:157`) | same | 0 | 17.1 | | parses |
-| `--version` | `catt v<version>, <codename>.` (`:162-166`); no `-V` | `batt v<version>, <codename>.`; `-V` is a usage error | 0 | 17.1 | | parses |
-| (no command) | help on stderr, exit 2 (click 8.2) | same: command list on stderr, exit 2 | 2 | 17.1 | | parses |
-| TIME | `S`, `M:S`, `H:M:S` of integers, no part above 59 when more than one (`:49-60`) | same; parts are non-negative integers (catt's Python `int` also takes a sign, e.g. `1:-5`) | 2 if bad | 17.1 | | deviation (planned): a negative time part is a usage error, not a time |
-| LVL | integer 0-100 (`:234`, `:520`) | same | 2 if out of range | 17.1 | | parses |
-| DELTA | integer 1-100, default 10 (`:529`, `:539`) | same | 2 if out of range | 17.1 | | parses |
+| `--version` | `catt v<version>, <codename>.` (`:162-166`); no `-V`; eager: printed even when other arguments follow | `batt v<version>, <codename>.`; `-V` is a usage error; not eager: with a bad argument after it (`--version nosuch`) the usage error wins, exit 2 | 0 | 17.1 | | parses |
+| (no command) | bare `catt`: help on stderr, exit 2 (click 8.2); `catt -d X`: `Missing command.` usage error, exit 2 | same: bare `batt` lists the commands on stderr; `batt -d X` prints a usage line and `error: missing command` | 2 | 17.1 | | parses |
+| TIME | `S`, `M:S`, `H:M:S` of integers, no part above 59 when more than one (`:49-60`); parts read by Python `int()` (sign, whitespace, `_`), so `1:-5` is 55 s | same, including signed parts (seconds as `i64`; beyond `i64` is a usage error) | 2 if bad | 17.1 | | parses |
+| LVL | integer 0-100 (`:234`, `:520`), read by Python `int()` | same | 2 if out of range | 17.1 | | parses |
+| DELTA | integer 1-100, default 10 (`:529`, `:539`), read by Python `int()` | same | 2 if out of range | 17.1 | | parses |
 | MUTED | click BOOL (`true/false 1/0 yes/no y/n t/f on/off`), default true (`:548`) | same, case-insensitive | 2 if bad | 17.1 | | parses |
 
 ## Commands
@@ -40,10 +40,10 @@ and per flag. Line numbers are `catt/cli.py` at that commit.
 | `cast -v/--volume LVL` | volume before playing (`:231-237`) | same | 2 if out of range | 17.7 | | parses |
 | `cast -b/--block` | wait until playback ends (`:238-245`) | same | 0, 1 | 17.7 | | parses |
 | `cast --stream-type NONE\|BUFFERED\|LIVE` | case-insensitive stream type (`:246-250`, `:86`) | same | 2 if bad | 17.7 | | parses |
-| `cast_site URL` | show a web page through the DashCast app (`:388-399`) | same, DashCast (`84912283`), the one non-DMR app; owner-gated | 0, 1 | 17.12 | | deviation (planned): owner-gated, may be cancelled |
-| `add VIDEO_URL` | add to the YouTube app's queue, YouTube only (`:402-423`) | add any URL to the DMR queue (`QUEUE_INSERT`) | 0, 1 | 17.10 | | deviation (planned): DMR queue, any URL |
+| `cast_site URL` | show a web page through the DashCast app (`:388-399`); `-` reads the URL from stdin, a local file is an error (`:89-101`) | same, DashCast (`84912283`), the one non-DMR app; owner-gated | 0, 1 | 17.12 | | deviation (planned): owner-gated, may be cancelled |
+| `add VIDEO_URL` | add to the YouTube app's queue, YouTube only (`:402-423`); `-` reads the URL from stdin, a local file is an error (`:89-101`) | add any URL to the DMR queue (`QUEUE_INSERT`) | 0, 1 | 17.10 | | deviation (planned): DMR queue, any URL |
 | `add -n/--play-next` | insert after the current video (`:404-409`) | same, on the DMR queue | 0, 1 | 17.10 | | deviation (planned): DMR queue |
-| `remove VIDEO_URL` | remove from the YouTube queue (`:426-439`) | remove from the DMR queue (`QUEUE_REMOVE`) | 0, 1 | 17.10 | | deviation (planned): DMR queue, any URL |
+| `remove VIDEO_URL` | remove from the YouTube queue (`:426-439`); `-` reads the URL from stdin, a local file is an error (`:89-101`) | remove from the DMR queue (`QUEUE_REMOVE`) | 0, 1 | 17.10 | | deviation (planned): DMR queue, any URL |
 | `clear` | empty the YouTube queue (`:442-446`) | empty the DMR queue | 0, 1 | 17.10 | | deviation (planned): DMR queue |
 | `pause` | pause (`:449-453`) | same | 0, 1 | 17.5 | | parses |
 | `play` | resume (`:456-460`) | same | 0, 1 | 17.5 | | parses |
@@ -63,9 +63,9 @@ and per flag. Line numbers are `catt/cli.py` at that commit.
 | `info -j/--json-output` | status as JSON; `{}` when nothing plays (`:563`, `:566-577`) | same | 0 | 17.6 | | parses |
 | `scan` | `host - name - manufacturer model` per device; none found is an error (`:583-612`) | same | 0, 1 | 17.3 | | parses |
 | `scan -j/--json-output` | devices as JSON keyed by name (`:586`, `:592-605`) | same | 0 | 17.3 | | parses |
-| `save [PATH]` | save playback state to PATH or the config dir; confirm overwrite (`:615-637`) | same | 0, 1 | 17.11 | | parses |
-| `restore [PATH]` | restore saved state (`:640-662`) | same | 0, 1 | 17.11 | | parses |
-| `subs [TRACK_ID]` | enable a subtitle track; no arguments prints a hint (`:360-385`) | same | 0, 1, 2 | 17.8 | | parses |
+| `save [PATH]` | save playback state to PATH or the config dir; confirm overwrite (`:615-637`); an existing unwritable PATH is a click usage error, exit 2 (`click.Path(writable=True)`, `:617`) | same, but PATH checks are user errors (17.1 Dev Notes): exit 1 where catt exits 2 | 0, 1 | 17.11 | | parses |
+| `restore [PATH]` | restore saved state (`:640-662`); a missing PATH is a click usage error, exit 2 (`click.Path(exists=True)`, `:642`) | same, but PATH checks are user errors (17.1 Dev Notes): exit 1 where catt exits 2 | 0, 1 | 17.11 | | parses |
+| `subs [TRACK_ID]` | enable a subtitle track; no arguments prints a hint; `-n`, `-l` and TRACK_ID may be combined and run in that order (`:360-385`) | same | 0, 1, 2 | 17.8 | | parses |
 | `subs -n/--off` | hide subtitles (`:362`) | same | 0, 1 | 17.8 | | parses |
 | `subs -l/--list` | list text tracks, `id<TAB>name` (`:363`) | same | 0, 1 | 17.8 | | parses |
 | `write_config` | deprecated: always fails pointing to `set_default` (`:665-667`) | same | 1 | 17.4 | | parses |

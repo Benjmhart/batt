@@ -1,10 +1,13 @@
 //! The command line: catt's commands, flags and argument types, as clap derive types.
 //!
-//! Only parsing lives here; `main.rs` dispatches and `cmd/` does the work. Later stories never edit
-//! this file, so every flag a command will need is parsed now.
-// Commands read these fields as their stories land (17.3-17.12); until then most are unread.
-#![allow(dead_code)]
+//! Only parsing lives here; `main.rs` dispatches and `cmd/` does the work. Later stories are not meant
+//! to edit this file, so every flag a command will need is parsed now; rules between parsed values
+//! (such as `-y` implying `-f`) belong to the command's `cmd/` file.
+//!
+//! Integers are read as Python's `int()` reads them (catt's types are click's, over `int()`).
+// The `#[allow(dead_code)]`s below: commands read these fields as their stories land (17.3-17.12).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -27,7 +30,7 @@ pub fn version_line() -> String {
 )]
 pub struct Cli {
     /// The Chromecast to use: its name, an alias or its IP address.
-    #[arg(short, long, value_name = "NAME_OR_IP")]
+    #[arg(short, long, value_name = "NAME_OR_IP", allow_hyphen_values = true)]
     pub device: Option<String>,
 
     /// Print the version and exit.
@@ -61,13 +64,14 @@ pub enum Command {
     Config(ConfigCommand),
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Args)]
 pub struct CastArgs {
-    /// URL or local file to play (`-` reads it from stdin).
-    pub video_url: String,
+    /// URL or local file to play (`-` reads it from stdin). An `OsString`: a file name need not be UTF-8.
+    pub video_url: OsString,
     /// Subtitles file or URL.
-    #[arg(short, long, value_name = "SUB")]
-    pub subtitles: Option<String>,
+    #[arg(short, long, value_name = "SUB", allow_hyphen_values = true)]
+    pub subtitles: Option<OsString>,
     /// Use the default media receiver (batt always does; accepted for compatibility).
     #[arg(short, long)]
     pub force_default: bool,
@@ -81,16 +85,16 @@ pub struct CastArgs {
     #[arg(short, long)]
     pub no_playlist: bool,
     /// A yt-dlp option as key=value; repeatable.
-    #[arg(short, long = "ytdl-option", value_name = "OPT", value_parser = parse_ytdl_option)]
+    #[arg(short, long = "ytdl-option", value_name = "OPT", value_parser = parse_ytdl_option, allow_hyphen_values = true)]
     pub ytdl_option: Vec<YtdlOption>,
     /// Start at this position.
-    #[arg(short = 't', long, value_name = "TIME", value_parser = parse_time)]
-    pub seek_to: Option<u64>,
+    #[arg(short = 't', long, value_name = "TIME", value_parser = parse_time, allow_hyphen_values = true)]
+    pub seek_to: Option<i64>,
     /// Title shown on the device.
-    #[arg(short = 'l', long, value_name = "TITLE")]
+    #[arg(short = 'l', long, value_name = "TITLE", allow_hyphen_values = true)]
     pub title: Option<String>,
     /// Volume, 0-100.
-    #[arg(short, long, value_name = "LVL", value_parser = clap::value_parser!(u8).range(0..=100))]
+    #[arg(short, long, value_name = "LVL", value_parser = parse_lvl)]
     pub volume: Option<u8>,
     /// Wait until playback ends before exiting.
     #[arg(short, long)]
@@ -110,6 +114,7 @@ pub enum StreamType {
     Live,
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Args)]
 pub struct SiteArgs {
     /// The page's URL.
@@ -118,6 +123,7 @@ pub struct SiteArgs {
 
 // clap's `rename_all` on a subcommand enum also renames its variants' flags, so two-word flags in
 // struct variants spell their `long` out.
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "snake_case")]
 pub enum QueueCommand {
@@ -134,6 +140,7 @@ pub enum QueueCommand {
     Clear,
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "snake_case")]
 pub enum ControlCommand {
@@ -154,31 +161,31 @@ pub enum ControlCommand {
     /// Go back by TIME (default 30 seconds).
     Rewind {
         #[arg(value_name = "TIME", value_parser = parse_time, default_value = "30")]
-        time: u64,
+        time: i64,
     },
     /// Go forward by TIME (default 30 seconds).
     Ffwd {
         #[arg(value_name = "TIME", value_parser = parse_time, default_value = "30")]
-        time: u64,
+        time: i64,
     },
     /// Jump to position TIME.
     Seek {
         #[arg(value_name = "TIME", value_parser = parse_time)]
-        time: u64,
+        time: i64,
     },
     /// Set the volume to LVL (0-100).
     Volume {
-        #[arg(value_name = "LVL", value_parser = clap::value_parser!(u8).range(0..=100))]
+        #[arg(value_name = "LVL", value_parser = parse_lvl)]
         level: u8,
     },
     /// Raise the volume by DELTA (1-100, default 10).
     Volumeup {
-        #[arg(value_name = "DELTA", value_parser = clap::value_parser!(u8).range(1..=100), default_value_t = 10)]
+        #[arg(value_name = "DELTA", value_parser = parse_delta, default_value = "10")]
         delta: u8,
     },
     /// Lower the volume by DELTA (1-100, default 10).
     Volumedown {
-        #[arg(value_name = "DELTA", value_parser = clap::value_parser!(u8).range(1..=100), default_value_t = 10)]
+        #[arg(value_name = "DELTA", value_parser = parse_delta, default_value = "10")]
         delta: u8,
     },
     /// Mute (default) or unmute.
@@ -188,6 +195,7 @@ pub enum ControlCommand {
     },
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "snake_case")]
 pub enum InfoCommand {
@@ -201,6 +209,7 @@ pub enum InfoCommand {
     },
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Args)]
 pub struct ScanArgs {
     /// Print JSON.
@@ -208,6 +217,7 @@ pub struct ScanArgs {
     pub json_output: bool,
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "snake_case")]
 pub enum StateCommand {
@@ -217,9 +227,11 @@ pub enum StateCommand {
     Restore { path: Option<PathBuf> },
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Args)]
 pub struct SubsArgs {
     /// Show this subtitle track.
+    #[arg(value_parser = parse_int)]
     pub track_id: Option<i64>,
     /// Hide subtitles.
     #[arg(short = 'n', long)]
@@ -229,6 +241,7 @@ pub struct SubsArgs {
     pub list: bool,
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "snake_case")]
 pub enum ConfigCommand {
@@ -246,12 +259,14 @@ pub enum ConfigCommand {
 
 /// A `-y key=value` option. The value is a list (`[a, b]`, `[]`), a boolean (`true`/`false`, any
 /// case) or else the string as given.
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YtdlOption {
     pub key: String,
     pub value: YtdlValue,
 }
 
+#[allow(dead_code)] // stub until 17.x
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YtdlValue {
     List(Vec<String>),
@@ -259,21 +274,57 @@ pub enum YtdlValue {
     Str(String),
 }
 
-/// TIME: `S`, `M:S` or `H:M:S` of whole numbers; with more than one part none may exceed 59.
-/// Returns seconds.
-pub fn parse_time(s: &str) -> Result<u64, String> {
+/// An integer as Python's `int()` reads it: surrounding whitespace, an optional sign, `_` between
+/// digits. Beyond `i64` it fails (Python has no limit; no catt value comes near it).
+fn py_int(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let groups_ok = digits
+        .split('_')
+        .all(|g| !g.is_empty() && g.bytes().all(|b| b.is_ascii_digit()));
+    if !groups_ok {
+        return None;
+    }
+    t.replace('_', "").parse().ok()
+}
+
+/// click's INT.
+pub fn parse_int(s: &str) -> Result<i64, String> {
+    py_int(s).ok_or_else(|| format!("`{s}` is not an integer"))
+}
+
+fn int_in(s: &str, lo: u8, hi: u8) -> Result<u8, String> {
+    py_int(s)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| (lo..=hi).contains(v))
+        .ok_or_else(|| format!("`{s}` is not an integer from {lo} to {hi}"))
+}
+
+/// LVL: 0-100.
+pub fn parse_lvl(s: &str) -> Result<u8, String> {
+    int_in(s, 0, 100)
+}
+
+/// DELTA: 1-100.
+pub fn parse_delta(s: &str) -> Result<u8, String> {
+    int_in(s, 1, 100)
+}
+
+/// TIME: `S`, `M:S` or `H:M:S` of integers; with more than one part none may exceed 59. Returns
+/// seconds. As in catt a part may be negative (`1:-5` is 55), so the result can be too.
+pub fn parse_time(s: &str) -> Result<i64, String> {
     let bad = || format!("`{s}` is not a time (S, M:S or H:M:S)");
     let parts = s
         .split(':')
-        .map(str::parse::<u64>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| bad())?;
+        .map(py_int)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(bad)?;
     if parts.len() > 3 || (parts.len() > 1 && parts.iter().any(|&p| p > 59)) {
         return Err(bad());
     }
     parts
         .iter()
-        .try_fold(0u64, |acc, &p| acc.checked_mul(60)?.checked_add(p))
+        .try_fold(0i64, |acc, &p| acc.checked_mul(60)?.checked_add(p))
         .ok_or_else(bad)
 }
 
@@ -327,9 +378,71 @@ mod tests {
         assert_eq!(parse_time("1:30"), Ok(90));
         assert_eq!(parse_time("1:01:30"), Ok(3690));
         assert_eq!(parse_time("0:59:59"), Ok(3599));
-        for bad in ["1:60", "60:00", "1:2:3:4", "x", "", "1:", "-5", "1:-5"] {
+        // Python int() forms, as catt takes them.
+        assert_eq!(parse_time("1:-5"), Ok(55));
+        assert_eq!(parse_time("-5"), Ok(-5));
+        assert_eq!(parse_time(" 1: 30 "), Ok(90));
+        assert_eq!(parse_time("+1_0"), Ok(10));
+        for bad in [
+            "1:60", "60:00", "1:2:3:4", "x", "", "1:", "1__0", "_1", "1_", "+-1", "- 1",
+        ] {
             assert!(parse_time(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ints_and_ranges() {
+        assert_eq!(parse_lvl(" 0"), Ok(0));
+        assert_eq!(parse_lvl("1_00"), Ok(100));
+        assert_eq!(parse_delta("+1"), Ok(1));
+        assert_eq!(parse_int("-2"), Ok(-2));
+        for bad in ["101", "-1", "256", "x", ""] {
+            assert!(parse_lvl(bad).is_err(), "{bad}");
+        }
+        assert!(parse_delta("0").is_err());
+    }
+
+    #[test]
+    fn defaults_and_repeats() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["batt"], args].concat())
+                .ok()
+                .and_then(|c| c.command)
+        };
+        let control = |args: &[&str]| match parse(args) {
+            Some(Command::Control(c)) => Some(c),
+            _ => None,
+        };
+        assert!(matches!(
+            control(&["rewind"]),
+            Some(ControlCommand::Rewind { time: 30 })
+        ));
+        assert!(matches!(
+            control(&["ffwd"]),
+            Some(ControlCommand::Ffwd { time: 30 })
+        ));
+        assert!(matches!(
+            control(&["volumeup"]),
+            Some(ControlCommand::Volumeup { delta: 10 })
+        ));
+        assert!(matches!(
+            control(&["volumedown"]),
+            Some(ControlCommand::Volumedown { delta: 10 })
+        ));
+        assert!(matches!(
+            control(&["volumemute"]),
+            Some(ControlCommand::Volumemute { muted: true })
+        ));
+        let Some(Command::Cast(cast)) = parse(&[
+            "cast", "u", "-t", "1:30", "-y", "a=1", "-y", "b=2", "-l", "-Live-",
+        ]) else {
+            panic!("cast did not parse");
+        };
+        assert_eq!(cast.seek_to, Some(90));
+        assert_eq!(cast.ytdl_option.len(), 2);
+        assert_eq!(cast.title.as_deref(), Some("-Live-"));
+        let cli = Cli::try_parse_from(["batt", "-d", "-den", "pause"]).ok();
+        assert_eq!(cli.and_then(|c| c.device).as_deref(), Some("-den"));
     }
 
     #[test]

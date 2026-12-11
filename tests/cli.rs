@@ -196,6 +196,7 @@ fn usage_errors_exit_2_on_stderr() {
         &["volumeup", "0"],
         &["volumeup", "101"],
         &["volumedown", "0"],
+        &["volumedown", "101"],
         &["volumemute", "maybe"],
         &["cast", "u", "--stream-type", "x"],
         &["cast", "u", "-y", "novalue"],
@@ -209,10 +210,29 @@ fn usage_errors_exit_2_on_stderr() {
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(out.stdout.is_empty(), "{args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.starts_with("error:") || err.starts_with("Error:"),
-            "{args:?}: {err}"
-        );
+        // clap's form (Dev Notes: `error:` or `Error:`); `Error:` alone is the exit-1 form.
+        assert!(err.starts_with("error:"), "{args:?}: {err}");
+        assert!(err.contains("Usage:"), "{args:?}: {err}");
+    }
+}
+
+/// A file name that is not UTF-8 reaches the command (catt, in Python, plays it), not a usage error.
+#[cfg(unix)]
+#[test]
+fn non_utf8_file_name_parses() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let name = OsStr::from_bytes(b"caf\xe9.mkv");
+    for args in [
+        [OsStr::new("cast"), name],
+        [OsStr::new("cast"), OsStr::new("u")],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_batt"))
+            .args(args)
+            .args([OsStr::new("-s"), name])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
     }
 }
 
@@ -246,11 +266,10 @@ fn version_shape() {
     assert_eq!(code(&["--version"]), 0);
     let line = String::from_utf8_lossy(&out.stdout);
     let line = line.trim_end();
-    assert!(
-        line.starts_with(concat!("batt v", env!("CARGO_PKG_VERSION"), ", ")),
-        "{line}"
-    );
+    let prefix = concat!("batt v", env!("CARGO_PKG_VERSION"), ", ");
+    assert!(line.starts_with(prefix), "{line}");
     assert!(line.ends_with('.'), "{line}");
+    assert!(line.len() > prefix.len() + 1, "empty codename: {line}");
     assert_eq!(line.lines().count(), 1);
 }
 
@@ -259,8 +278,9 @@ fn compat_table_has_every_command() {
     // include_str!, not a path from CARGO_MANIFEST_DIR: fleet-run reuses test binaries across job directories.
     let doc = include_str!("../docs/catt-compat.md");
     for cmd in COMMANDS {
+        // The name must end there (a backtick or a space), so `cast_site` does not stand in for `cast`.
         assert!(
-            doc.contains(&format!("| `{cmd}")),
+            doc.contains(&format!("| `{cmd}`")) || doc.contains(&format!("| `{cmd} ")),
             "{cmd} has no row in docs/catt-compat.md"
         );
     }

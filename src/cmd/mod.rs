@@ -1,5 +1,6 @@
 //! One module per command group; each later story owns its file.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 pub mod cast;
@@ -15,7 +16,7 @@ pub mod subs;
 /// The options before the command, passed to every command.
 #[derive(Debug)]
 pub struct Global {
-    /// `-d NAME_OR_IP` as given; `None` when absent, so a command can tell it from a config default.
+    /// `-d NAME_OR_IP` as given; `None` when absent or empty, so a command can tell it from a config default.
     pub device: Option<String>,
 }
 
@@ -38,6 +39,7 @@ pub fn select_device(global: &Global) -> Option<String> {
 
 /// The only place a user error is formatted.
 pub fn fail(err: &UserError) -> ExitCode {
-    eprintln!("Error: {err}.");
+    // A closed stderr is no reason to panic: the exit code still says it failed.
+    let _ = writeln!(std::io::stderr(), "Error: {err}.");
     ExitCode::FAILURE
 }

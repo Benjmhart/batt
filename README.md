@@ -13,6 +13,24 @@ taken there).
 - Written fresh in Rust. catt was read for its behaviour and command-line surface only; no code was
   translated from it.
 
+## Usage
+
+```
+batt [-d NAME_OR_IP] <command> [arguments]
+```
+
+The commands and flags are catt's, spelled the same (`play_toggle`, not `play-toggle`); `-d` goes before
+the command. `batt --help` lists them, `batt <command> --help` explains one. Exit codes: `0` success,
+`1` the command failed (`Error: <message>.` on stderr), `2` a usage error. Where batt deliberately
+differs from catt, and which commands work yet, is in [docs/catt-compat.md](docs/catt-compat.md).
+
+```
+batt scan
+batt -d "Living Room" cast movie.mkv -t 1:30
+batt -d 192.168.1.20 volume 40
+batt -d "Living Room" set_default
+```
+
 ## Development
 
 `mise run ci` is the whole gate (fmt, clippy, tests, an MSRV 1.85 check). One branch, `main`.

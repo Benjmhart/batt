@@ -31,10 +31,17 @@ impl UserError {
     }
 }
 
-/// The device a command talks to. Stub: the `-d` value unchanged (17.4 adds aliases and the default).
-#[allow(dead_code)] // called by the commands from 17.3 on
-pub fn select_device(global: &Global) -> Option<String> {
-    global.device.clone()
+/// The device a command talks to: `-d`, else the config default, through the aliases (catt's order).
+/// `None`: neither is set (the command then takes the first device found). An unreadable config is
+/// an error, as in catt, rather than a silent fall back to some other device.
+pub fn select_device(global: &Global) -> Result<Option<String>, UserError> {
+    use batt::config::{Config, config_path};
+    // No home folder means no config file (catt's expanduser never fails), so `-d <ip>` still works.
+    let config = match config_path() {
+        Ok(path) => Config::load(&path)?,
+        Err(_) => Config::parse("")?,
+    };
+    Ok(batt::config::resolve(global.device.as_deref(), &config))
 }
 
 /// The only place a user error is formatted.

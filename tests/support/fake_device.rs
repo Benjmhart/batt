@@ -8,7 +8,6 @@
 
 use batt::castv2::{self, CastMessage};
 use serde_json::{Value, json};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -31,14 +30,15 @@ pub struct CastFake {
 impl CastFake {
     #[allow(deprecated)] // the ring provider, as in src/castv2.rs
     pub async fn start() -> CastFake {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        // include_bytes!, not a CARGO_MANIFEST_DIR path: fleet-run reuses test binaries across
+        // job directories, where that path is gone.
         let certs =
-            rustls::pki_types::CertificateDer::pem_file_iter(dir.join("cast_test_cert.pem"))
-                .unwrap()
+            rustls::pki_types::CertificateDer::pem_slice_iter(include_bytes!("cast_test_cert.pem"))
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
         let key =
-            rustls::pki_types::PrivateKeyDer::from_pem_file(dir.join("cast_test_key.pem")).unwrap();
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(include_bytes!("cast_test_key.pem"))
+                .unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

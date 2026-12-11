@@ -3,4 +3,5 @@
 
 //! Test support shared by the integration tests.
 
+pub mod dmr;
 pub mod fake_device;

@@ -877,6 +877,97 @@ fn media_status(v: &Value) -> Option<MediaStatus> {
     })
 }
 
+/// A running app as `RECEIVER_STATUS` describes it (17.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppInfo {
+    pub session: AppSession,
+    pub display_name: Option<String>,
+    pub status_text: Option<String>,
+    pub icon_url: Option<String>,
+    /// The namespaces the app speaks, e.g. `urn:x-cast:com.google.cast.media`.
+    pub namespaces: Vec<String>,
+}
+
+/// A whole `RECEIVER_STATUS` (17.5): the running apps, first one first, and the volume.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiverStatus {
+    pub apps: Vec<AppInfo>,
+    pub volume_level: f64,
+    pub volume_muted: bool,
+    pub is_active_input: Option<bool>,
+    pub is_stand_by: Option<bool>,
+}
+
+impl CastClient {
+    /// The receiver's status: apps and volume (`GET_STATUS`).
+    pub async fn receiver_status(&self) -> Result<ReceiverStatus, CastError> {
+        self.receiver(json!({ "type": "GET_STATUS" })).await
+    }
+
+    /// Sets the receiver volume, `level` clamped to 0..=1 (`SET_VOLUME`).
+    pub async fn set_volume(&self, level: f64) -> Result<ReceiverStatus, CastError> {
+        finite(level)?;
+        let level = level.clamp(0.0, 1.0);
+        self.receiver(json!({ "type": "SET_VOLUME", "volume": { "level": level } }))
+            .await
+    }
+
+    /// Mutes or unmutes the receiver (`SET_VOLUME`).
+    pub async fn set_muted(&self, muted: bool) -> Result<ReceiverStatus, CastError> {
+        self.receiver(json!({ "type": "SET_VOLUME", "volume": { "muted": muted } }))
+            .await
+    }
+
+    /// The first entry of the app's `MEDIA_STATUS` with every field as sent; `None` when it lists
+    /// no media session.
+    pub async fn media_status_json(&self, app: &AppSession) -> Result<Option<Value>, CastError> {
+        let t = &app.transport_id;
+        let v = bounded(self.timeout, async {
+            self.join(t).await?;
+            self.exchange(t, NS_MEDIA, json!({ "type": "GET_STATUS" }))
+                .await
+        })
+        .await?;
+        expect(&v, "MEDIA_STATUS")?;
+        Ok(v["status"].as_array().and_then(|s| s.first()).cloned())
+    }
+
+    async fn receiver(&self, body: Value) -> Result<ReceiverStatus, CastError> {
+        let v = self.request(RECEIVER, NS_RECEIVER, body).await?;
+        expect(&v, "RECEIVER_STATUS")?;
+        Ok(receiver_status(&v))
+    }
+}
+
+fn receiver_status(v: &Value) -> ReceiverStatus {
+    let s = &v["status"];
+    let text = |a: &Value, k: &str| a[k].as_str().map(str::to_owned);
+    let apps = s["applications"].as_array().into_iter().flatten();
+    ReceiverStatus {
+        apps: apps
+            .filter_map(|a| {
+                Some(AppInfo {
+                    session: AppSession {
+                        app_id: a["appId"].as_str()?.to_owned(),
+                        session_id: a["sessionId"].as_str()?.to_owned(),
+                        transport_id: a["transportId"].as_str()?.to_owned(),
+                    },
+                    display_name: text(a, "displayName"),
+                    status_text: text(a, "statusText"),
+                    icon_url: text(a, "iconUrl"),
+                    namespaces: (a["namespaces"].as_array().into_iter().flatten())
+                        .filter_map(|n| n["name"].as_str().map(str::to_owned))
+                        .collect(),
+                })
+            })
+            .collect(),
+        volume_level: s["volume"]["level"].as_f64().unwrap_or_default(),
+        volume_muted: s["volume"]["muted"].as_bool().unwrap_or_default(),
+        is_active_input: s["isActiveInput"].as_bool(),
+        is_stand_by: s["isStandBy"].as_bool(),
+    }
+}
+
 /// Reads frames until the connection ends. No read timeout of its own: the heartbeat closes a
 /// device that goes silent (3 unanswered pings), mid-frame or not.
 async fn read_loop(

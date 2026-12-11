@@ -6,8 +6,9 @@ use std::net::{IpAddr, TcpListener};
 use std::time::Duration;
 
 use batt::discovery::{
-    Device, DiscoveryError, Json, SCAN_BANNER, collect, device_from_service, format_scan_text,
-    is_ip_address, json_pretty, pick, port_from_env, probe_ip, scan_json,
+    Answer, Device, DiscoveryError, Json, SCAN_BANNER, collect, device_from_service,
+    format_scan_text, gather, is_ip_address, json_pretty, pick, port_from_env, probe_ip, scan_json,
+    scan_output,
 };
 
 const ID: &str = "0123456789abcdef0123456789ABCDEF";
@@ -34,8 +35,15 @@ fn device_from_service_reads_the_txt_record() {
     let d = device_from_service(&[ip("fe80::1"), ip("192.168.1.68")], 8009, &txt).unwrap();
     assert_eq!(d, dev("Den TV 2", "192.168.1.68", UUID));
 
-    let global_v6 = device_from_service(&[ip("fe80::1"), ip("2001:db8::1")], 8009, &txt).unwrap();
-    assert_eq!(global_v6.host, "2001:db8::1");
+    let host = |addrs: &[&str]| {
+        let addrs: Vec<IpAddr> = addrs.iter().map(|a| ip(a)).collect();
+        device_from_service(&addrs, 8009, &txt).unwrap().host
+    };
+    assert_eq!(host(&["fe80::1", "2001:db8::1"]), "2001:db8::1");
+    assert_eq!(host(&["2001:db8::1", "10.0.0.2"]), "10.0.0.2");
+    assert_eq!(host(&["169.254.3.4", "2001:db8::1"]), "2001:db8::1");
+    assert_eq!(host(&["fe80::1", "169.254.3.4"]), "169.254.3.4");
+    assert_eq!(host(&["fe80::1"]), "fe80::1");
 
     let other = device_from_service(
         &[ip("10.0.0.2")],
@@ -44,6 +52,27 @@ fn device_from_service_reads_the_txt_record() {
     )
     .unwrap();
     assert_eq!(other.manufacturer.as_deref(), Some("Unknown manufacturer"));
+
+    let no_md = device_from_service(&[ip("10.0.0.2")], 8009, &[("id", ID), ("fn", "X")]).unwrap();
+    assert_eq!(no_md.model_name, None);
+    assert_eq!(
+        format_scan_text(std::slice::from_ref(&no_md)),
+        "10.0.0.2 - X - Unknown manufacturer None\n"
+    );
+    assert!(scan_json(&[no_md]).contains("\"model_name\": null,"));
+}
+
+#[test]
+fn device_from_service_needs_a_valid_id() {
+    let one = |id: Option<&str>| {
+        let mut txt = vec![("fn", "Den")];
+        txt.extend(id.map(|id| ("id", id)));
+        device_from_service(&[ip("10.0.0.2")], 8009, &txt).and_then(|d| d.uuid)
+    };
+    assert_eq!(one(None), None);
+    assert_eq!(one(Some("0123456789abcdef")), None);
+    assert_eq!(one(Some("0123456789abcdef0123456789abcdeg")), None);
+    assert_eq!(one(Some(UUID)).as_deref(), Some(UUID));
 }
 
 #[test]
@@ -73,6 +102,87 @@ fn collect_dedupes_by_uuid_and_sorts_by_name_bytes() {
         collect(events),
         vec![dev("Zeta", "10.0.0.9", a), dev("alpha", "10.0.0.1", b)]
     );
+}
+
+#[test]
+fn collect_keeps_arrival_order_for_equal_names() {
+    let a = "aaaaaaaa-0000-0000-0000-000000000000";
+    let b = "bbbbbbbb-0000-0000-0000-000000000000";
+    for _ in 0..20 {
+        let got = collect(vec![
+            dev("Same", "10.0.0.2", b),
+            dev("Same", "10.0.0.1", a),
+            dev("Same", "10.0.0.3", b),
+        ]);
+        assert_eq!(
+            got,
+            vec![dev("Same", "10.0.0.3", b), dev("Same", "10.0.0.1", a)]
+        );
+    }
+}
+
+fn answer(addrs: &[&str], name: &str, id: &str) -> Answer {
+    let txt = [("id", id), ("fn", name), ("md", "Chromecast")];
+    (
+        addrs.iter().map(|a| ip(a)).collect(),
+        8009,
+        txt.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+#[test]
+fn gather_builds_dedupes_and_stops_early() {
+    let a = "aaaaaaaa000000000000000000000000";
+    let b = "bbbbbbbb000000000000000000000000";
+    let script = vec![
+        answer(&["10.0.0.9"], "Zeta", a),
+        (vec![ip("10.0.0.5")], 8009, vec![("id".into(), b.into())]), // no fn: skipped
+        answer(&["10.0.0.1"], "alpha", b),
+        answer(&["10.0.0.8"], "Zeta", a),
+    ];
+    let all = gather(script.clone(), |_| false);
+    let hosts: Vec<&str> = all.iter().map(|d| d.host.as_str()).collect();
+    assert_eq!(hosts, ["10.0.0.8", "10.0.0.1"]);
+
+    // Stops at the first match: the later answers are never read.
+    let mut read = 0;
+    let found = gather(script.into_iter().inspect(|_| read += 1), |d| {
+        d.friendly_name == "alpha"
+    });
+    assert_eq!(read, 3);
+    assert_eq!(found.len(), 2);
+
+    // A link-local IPv6 match does not stop the wait; the next answer brings the IPv4 address.
+    let mut read = 0;
+    let script = vec![
+        answer(&["fe80::1"], "Den", a),
+        answer(&["fe80::1", "10.0.0.4"], "Den", a),
+        answer(&["10.0.0.6"], "Other", b),
+    ];
+    let found = gather(script.into_iter().inspect(|_| read += 1), |d| {
+        d.friendly_name == "Den"
+    });
+    assert_eq!(read, 2);
+    assert_eq!(pick(Some("Den"), &found).unwrap().host, "10.0.0.4");
+}
+
+#[test]
+fn scan_output_text_json_and_empty() {
+    let devs = [dev("Den TV 2", "192.168.1.68", UUID)];
+    assert_eq!(
+        scan_output(false, &devs).unwrap(),
+        "192.168.1.68 - Den TV 2 - Google Inc. Chromecast\n"
+    );
+    assert!(matches!(
+        scan_output(false, &[]),
+        Err(DiscoveryError::NoDevices)
+    ));
+    assert_eq!(scan_output(true, &[]).unwrap(), "{}\n");
+    let json = scan_output(true, &devs).unwrap();
+    assert_eq!(json, scan_json(&devs) + "\n");
+    assert!(!json.contains(SCAN_BANNER));
 }
 
 #[test]
@@ -176,13 +286,11 @@ fn probe_ip_connects_or_fails() {
     );
     assert_eq!((d.uuid, d.model_name, d.manufacturer), (None, None, None));
 
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let err = probe_ip("127.0.0.1", closed, Duration::from_secs(5)).unwrap_err();
+    // Port 0 never accepts a connection, so no other test can make this one pass.
+    let err = probe_ip("127.0.0.1", 0, Duration::from_secs(5)).unwrap_err();
     assert_eq!(err.to_string(), "No device found at 127.0.0.1");
+    let err = probe_ip("den", port, Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.to_string(), "No device found at den");
 }
 
 #[test]
@@ -200,4 +308,29 @@ fn cast_port_from_env() {
     assert_eq!(port_from_env(None), 8009);
     assert_eq!(port_from_env(Some("9000")), 9000);
     assert_eq!(port_from_env(Some("junk")), 8009);
+    assert_eq!(port_from_env(Some("0")), 8009);
+    assert_eq!(port_from_env(Some("70000")), 8009);
+}
+
+#[test]
+fn mdns_error_text() {
+    let e = DiscoveryError::from(mdns_sd::Error::Msg("bind failed".into()));
+    assert_eq!(e.to_string(), "mDNS browse failed: bind failed");
+}
+
+#[test]
+fn json_floats_and_escapes_as_python() {
+    let f = |x: f64| json_pretty(&Json::Float(x));
+    assert_eq!(f(1e16), "1e+16");
+    assert_eq!(f(1.5e300), "1.5e+300");
+    assert_eq!(f(1e-7), "1e-07");
+    assert_eq!(f(0.0001), "0.0001");
+    assert_eq!(f(1e15), "1000000000000000.0");
+    assert_eq!(f(-2.5), "-2.5");
+    assert_eq!(f(f64::NAN), "NaN");
+    assert_eq!(f(f64::NEG_INFINITY), "-Infinity");
+    assert_eq!(
+        json_pretty(&Json::Str("\r\t\u{8}\u{c}\u{1}".into())),
+        "\"\\r\\t\\b\\f\\u0001\""
+    );
 }

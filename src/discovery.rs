@@ -5,7 +5,6 @@
 //! Everything a test needs is a pure function over injected values; only [`browse`] and
 //! [`find_device`] touch the network.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -47,18 +46,18 @@ pub enum DiscoveryError {
 }
 
 /// Builds a device from one resolved mDNS service: TXT `id` (32 hex digits) is the uuid, `fn` the
-/// name, `md` the model. `None` without a name, a valid id or an address. An IPv4 address is
-/// preferred, then a global IPv6 one (a link-local one needs a scope id the Cast client refuses).
+/// name, `md` the model. `None` without a name, a valid id (the dedupe key) or an address. The
+/// address preferred: IPv4, then global IPv6, then link-local IPv4, then link-local IPv6 (which
+/// needs a scope id the Cast client refuses).
 pub fn device_from_service(addrs: &[IpAddr], port: u16, txt: &[(&str, &str)]) -> Option<Device> {
     let get = |key: &str| txt.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     let friendly_name = get("fn")?.to_owned();
     let uuid = hyphenated_uuid(get("id")?)?;
     let host = addrs
         .iter()
-        .min_by_key(|a| match a {
-            IpAddr::V4(_) => (0, **a),
-            IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => (2, **a),
-            IpAddr::V6(_) => (1, **a),
+        .min_by_key(|a| {
+            let apipa = matches!(a, IpAddr::V4(v4) if v4.is_link_local());
+            (needs_scope(a), apipa, a.is_ipv6(), **a)
         })?
         .to_string();
     let model_name = get("md").map(str::to_owned);
@@ -70,6 +69,11 @@ pub fn device_from_service(addrs: &[IpAddr], port: u16, txt: &[(&str, &str)]) ->
         model_name,
         friendly_name,
     })
+}
+
+/// A link-local IPv6 address: reachable only with a scope id.
+fn needs_scope(a: &IpAddr) -> bool {
+    matches!(a, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
 }
 
 /// `0123…` (32 hex digits, hyphens allowed) as a lowercase 8-4-4-4-12 uuid, as Python's `str(UUID(..))`.
@@ -118,13 +122,16 @@ pub fn manufacturer(model: Option<&str>) -> &'static str {
     }
 }
 
-/// The devices a browse saw: one per uuid (the latest answer wins), sorted by name.
+/// The devices a browse saw: one per uuid (the latest answer wins, in the first one's place),
+/// sorted by name; equal names keep the order they were first seen in, as Python's stable sort.
 pub fn collect(seen: impl IntoIterator<Item = Device>) -> Vec<Device> {
-    let mut by_uuid: HashMap<Option<String>, Device> = HashMap::new();
+    let mut devices: Vec<Device> = Vec::new();
     for d in seen {
-        by_uuid.insert(d.uuid.clone(), d);
+        match devices.iter_mut().find(|x| x.uuid == d.uuid) {
+            Some(slot) => *slot = d,
+            None => devices.push(d),
+        }
     }
-    let mut devices: Vec<Device> = by_uuid.into_values().collect();
     // Byte order of UTF-8 is code point order, as Python's `sorted`.
     devices.sort_by(|a, b| a.friendly_name.cmp(&b.friendly_name));
     devices
@@ -143,29 +150,58 @@ fn browse_until(
     let daemon = ServiceDaemon::new()?;
     let events = daemon.browse(SERVICE_TYPE)?;
     let deadline = Instant::now() + wait;
-    let mut seen = Vec::new();
     // A disconnected channel (daemon gone) ends the wait like the deadline does.
-    while let Ok(event) = events.recv_deadline(deadline) {
+    let answers = std::iter::from_fn(|| events.recv_deadline(deadline).ok()).filter_map(|event| {
         let ServiceEvent::ServiceResolved(svc) = event else {
-            continue;
+            return None;
         };
-        let addrs: Vec<IpAddr> = svc.addresses.iter().map(|a| a.to_ip_addr()).collect();
-        let txt: Vec<(&str, &str)> = svc
+        let addrs = svc.addresses.iter().map(|a| a.to_ip_addr()).collect();
+        let txt = svc
             .txt_properties
             .iter()
-            .map(|p| (p.key(), p.val_str()))
+            .map(|p| (p.key().to_owned(), p.val_str().to_owned()))
             .collect();
-        if let Some(d) = device_from_service(&addrs, svc.port, &txt) {
-            let stop = done(&d);
-            seen.push(d);
-            if stop {
-                break;
-            }
-        }
-    }
+        Some((addrs, svc.port, txt))
+    });
+    let devices = gather(answers, done);
     // Best effort: the daemon thread ends with the process anyway.
     let _ = daemon.shutdown();
-    Ok(collect(seen))
+    Ok(devices)
+}
+
+/// One resolved mDNS service: its addresses, port and TXT pairs.
+pub type Answer = (Vec<IpAddr>, u16, Vec<(String, String)>);
+
+/// The devices in a stream of answers, as [`collect`], stopping after the first device `done`
+/// holds for, unless its address is link-local IPv6 (a later answer may bring a usable one).
+pub fn gather(
+    answers: impl IntoIterator<Item = Answer>,
+    done: impl Fn(&Device) -> bool,
+) -> Vec<Device> {
+    let mut seen = Vec::new();
+    for (addrs, port, txt) in answers {
+        let txt: Vec<(&str, &str)> = txt.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let Some(d) = device_from_service(&addrs, port, &txt) else {
+            continue;
+        };
+        let stop = done(&d) && !d.host.parse::<IpAddr>().is_ok_and(|a| needs_scope(&a));
+        seen.push(d);
+        if stop {
+            break;
+        }
+    }
+    collect(seen)
+}
+
+/// What `scan` prints after its banner: the `-j` object (`{}` when empty) or the text lines.
+pub fn scan_output(json: bool, devices: &[Device]) -> Result<String, DiscoveryError> {
+    if json {
+        Ok(scan_json(devices) + "\n")
+    } else if devices.is_empty() {
+        Err(DiscoveryError::NoDevices)
+    } else {
+        Ok(format_scan_text(devices))
+    }
 }
 
 /// The `scan` lines, one per device: `<host> - <name> - <manufacturer> <model>`.
@@ -244,7 +280,17 @@ fn write_json(out: &mut String, value: &Json, depth: usize) {
         Json::Float(f) if f.is_infinite() => {
             out.push_str(if *f > 0.0 { "Infinity" } else { "-Infinity" })
         }
-        Json::Float(f) => out.push_str(&format!("{f:?}")),
+        // `{:?}` turns to exponent form where Python's `repr` does; Python writes `1e+16`, `1e-07`.
+        Json::Float(f) => {
+            let s = format!("{f:?}");
+            match s.split_once('e') {
+                Some((m, e)) => {
+                    let (sign, digits) = e.strip_prefix('-').map_or(("+", e), |d| ("-", d));
+                    let _ = write!(out, "{m}e{sign}{digits:0>2}");
+                }
+                None => out.push_str(&s),
+            }
+        }
         Json::Str(s) => write_str(out, s),
         Json::List(items) if items.is_empty() => out.push_str("[]"),
         Json::Obj(fields) if fields.is_empty() => out.push_str("{}"),

@@ -57,6 +57,7 @@ const PARSES: &[&[&str]] = &[
         "-b",
     ],
     &["cast", "-", "--stream-type", "BUFFERED"],
+    &["cast", "u", "-t", "-5"],
     &[
         "cast",
         "a.mp4",
@@ -204,6 +205,7 @@ fn usage_errors_exit_2_on_stderr() {
         &["set_alias"],
         &["subs", "x"],
         &["-d", "X"],
+        &["--version", "nosuch"],
     ];
     for args in cases {
         let out = batt(args);
@@ -260,10 +262,24 @@ fn no_command_lists_commands_and_exits_2() {
     }
 }
 
+/// The usage line is the failing command's, even when `-d`'s value is another command's name.
+#[test]
+fn usage_line_names_the_command() {
+    for (args, usage) in [
+        (&["seek", "x"][..], "Usage: batt seek"),
+        (&["-d", "play", "volume", "101"], "Usage: batt volume"),
+        (&["--device", "info", "seek", "x"], "Usage: batt seek"),
+    ] {
+        let err = String::from_utf8_lossy(&batt(args).stderr).into_owned();
+        assert!(err.contains(usage), "{args:?}: {err}");
+    }
+}
+
 #[test]
 fn version_shape() {
     let out = batt(&["--version"]);
     assert_eq!(code(&["--version"]), 0);
+    assert_eq!(code(&["--version", "pause"]), 0);
     let line = String::from_utf8_lossy(&out.stdout);
     let line = line.trim_end();
     let prefix = concat!("batt v", env!("CARGO_PKG_VERSION"), ", ");

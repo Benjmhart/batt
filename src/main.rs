@@ -58,11 +58,20 @@ fn with_usage(mut err: clap::Error) -> clap::Error {
         .get_subcommands()
         .map(|c| c.get_name().to_owned())
         .collect();
-    let named = std::env::args_os().skip(1).find_map(|a| {
-        a.to_str()
-            .filter(|a| names.iter().any(|n| n == a))
-            .map(str::to_owned)
-    });
+    // The command is the first token that is neither an option nor the value of `-d`/`--device`.
+    let mut args = std::env::args_os().skip(1);
+    let mut named = None;
+    while let Some(a) = args.next() {
+        if a == "-d" || a == "--device" {
+            args.next();
+        } else if !a.to_string_lossy().starts_with('-') {
+            named = a
+                .to_str()
+                .filter(|a| names.iter().any(|n| n == a))
+                .map(str::to_owned);
+            break;
+        }
+    }
     let usage = named
         .and_then(|n| batt.find_subcommand_mut(n))
         .map(clap::Command::render_usage)

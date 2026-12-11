@@ -6,6 +6,9 @@ and per flag. Line numbers are `catt/cli.py` at that commit.
 - **Exit codes:** `0` success; `1` the command failed (`Error: <message>.` on stderr); `2` a usage error (unknown
   command or flag, a bad or missing argument; usage text and `error: ...` on stderr). batt's usage text is clap's,
   not click's: scripts should test the exit code, not the text.
+- **Non-UTF-8 arguments:** only file names (`cast VIDEO_URL`, `-s`) may be non-UTF-8. Anywhere else (`-d`, `-l`,
+  the `cast_site`/`add`/`remove` URL, `set_alias NAME`) one is a usage error, exit 2, where catt (Python) fails the
+  command, exit 1. Deviation (planned): device names, titles and URLs are text.
 - **Test:** filled in by 17.13 (`tests/compat.rs`). Until then `tests/cli.rs` proves that every row parses.
 - **Status:** `parses` (17.1: accepted with catt's arguments, the command is a stub that fails `not implemented
   yet`), `deviation (planned)` (batt will deliberately differ, reason given), and later `same` or `deviation`.
@@ -18,9 +21,9 @@ and per flag. Line numbers are `catt/cli.py` at that commit.
 | `-h/--help` | help, exit 0, global or per command (`:157`) | same | 0 | 17.1 | | parses |
 | `--version` | `catt v<version>, <codename>.` (`:162-166`); no `-V`; eager: printed even when other arguments follow | `batt v<version>, <codename>.`; `-V` is a usage error; not eager: with a bad argument after it (`--version nosuch`) the usage error wins, exit 2 | 0 | 17.1 | | parses |
 | (no command) | bare `catt`: help on stderr, exit 2 (click 8.2); `catt -d X`: `Missing command.` usage error, exit 2 | same: bare `batt` lists the commands on stderr; `batt -d X` prints a usage line and `error: missing command` | 2 | 17.1 | | parses |
-| TIME | `S`, `M:S`, `H:M:S` of integers, no part above 59 when more than one (`:49-60`); parts read by Python `int()` (sign, whitespace, `_`), so `1:-5` is 55 s | same, including signed parts (seconds as `i64`; beyond `i64` is a usage error) | 2 if bad | 17.1 | | parses |
-| LVL | integer 0-100 (`:234`, `:520`), read by Python `int()` | same | 2 if out of range | 17.1 | | parses |
-| DELTA | integer 1-100, default 10 (`:529`, `:539`), read by Python `int()` | same | 2 if out of range | 17.1 | | parses |
+| TIME | `S`, `M:S`, `H:M:S` of integers, no part above 59 when more than one (`:49-60`); parts read by Python `int()` (sign, whitespace, `_`), so `1:-5` is 55 s | same, including signed parts, ASCII digits only (seconds as `i64`; beyond `i64` is a usage error) | 2 if bad | 17.1 | | parses |
+| LVL | integer 0-100 (`:234`, `:520`), read by Python `int()` | same, ASCII digits only | 2 if out of range | 17.1 | | parses |
+| DELTA | integer 1-100, default 10 (`:529`, `:539`), read by Python `int()` | same, ASCII digits only | 2 if out of range | 17.1 | | parses |
 | MUTED | click BOOL (`true/false 1/0 yes/no y/n t/f on/off`), default true (`:548`) | same, case-insensitive | 2 if bad | 17.1 | | parses |
 
 ## Commands

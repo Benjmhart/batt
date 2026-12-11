@@ -145,9 +145,9 @@ impl Config {
             if keys.iter().any(|(k, _)| *k == key) {
                 return Err(err("key repeated in its section"));
             }
-            // configparser's interpolation reads `%%` as `%` (catt uses BasicInterpolation).
-            // ponytail: `%(name)s` references are kept as text; catt.cfg never has one.
-            keys.push((key, trimmed[sep + 1..].trim().replace("%%", "%")));
+            // Raw text, as configparser stores it: `%%` is unescaped only by `get`/`alias_of`,
+            // so sections catt never reads are written back unchanged.
+            keys.push((key, trimmed[sep + 1..].trim().to_owned()));
             open_key = Some(indent);
         }
         let mut config = Self { sections };
@@ -180,7 +180,7 @@ impl Config {
         for (name, keys) in &self.sections {
             out.push_str(&format!("[{name}]\n"));
             for (key, value) in keys {
-                let value = value.replace('%', "%%").replace('\n', "\n\t");
+                let value = value.replace('\n', "\n\t");
                 out.push_str(&format!("{key} = {value}\n"));
             }
             out.push('\n');
@@ -189,8 +189,8 @@ impl Config {
     }
 
     /// Rewrites the whole file, creating its folder tree. Refuses a config that would not read back
-    /// the same (an alias or device name with `=`, `:`, a newline or edge spaces), so a write never
-    /// leaves a file catt or batt cannot read.
+    /// the same (an alias name that is empty, has edge spaces, `=`, `:`, a newline or a leading `[`,
+    /// `#` or `;`; a value with edge spaces), so a write never leaves a file catt or batt cannot read.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = self.to_ini();
         if Self::parse(&text).ok().as_ref() != Some(self) {
@@ -206,6 +206,10 @@ impl Config {
         // A temp file renamed over the old one, so an interrupted write never leaves a truncated
         // file. The link's target is replaced, so a symlinked catt.cfg (a dotfiles repo) stays one.
         let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        // A rename would replace a read-only file that catt's open("w") cannot write: refuse it too.
+        if std::fs::metadata(&target).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(io(std::io::ErrorKind::PermissionDenied.into()));
+        }
         let mut tmp = target.clone().into_os_string();
         tmp.push(format!(".{}.tmp", std::process::id()));
         let tmp = PathBuf::from(tmp);
@@ -217,7 +221,9 @@ impl Config {
         written.map_err(io)
     }
 
-    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+    /// The value as configparser's interpolation reads it: `%%` is `%`.
+    /// ponytail: `%(name)s` references are kept as text; catt.cfg never has one.
+    pub fn get(&self, section: &str, key: &str) -> Option<String> {
         let key = key.to_lowercase();
         self.sections
             .iter()
@@ -225,16 +231,18 @@ impl Config {
             .1
             .iter()
             .find(|(k, _)| *k == key)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.replace("%%", "%"))
     }
 
-    /// Sets `key` (lowercased) in `section`, in place if it exists, else at the end.
+    /// Sets `key` (lowercased) in `section`, in place if it exists, else at the end. A `%` is
+    /// stored as configparser's `%%`.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
         let key = key.to_lowercase();
+        let value = value.replace('%', "%%");
         let keys = self.section_mut(section);
         match keys.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, v)) => *v = value.to_owned(),
-            None => keys.push((key, value.to_owned())),
+            Some((_, v)) => *v = value,
+            None => keys.push((key, value)),
         }
     }
 
@@ -254,7 +262,7 @@ impl Config {
             .find(|(n, _)| n == ALIASES)?
             .1
             .iter()
-            .find(|(_, v)| v == device)
+            .find(|(_, v)| v.replace("%%", "%") == device)
             .map(|(k, _)| k.clone())
     }
 
@@ -284,18 +292,14 @@ fn write_synced(tmp: &Path, text: &str, like: &Path) -> std::io::Result<()> {
 /// catt's `-d` order: the flag, else the config default (an empty one is none); an IP passes
 /// through, anything else goes through the aliases (looked up lowercased), else is used as typed.
 pub fn resolve(flag: Option<&str>, config: &Config) -> Option<String> {
-    let desc = flag
-        .filter(|d| !d.is_empty())
-        .or_else(|| config.get(OPTIONS, "device").filter(|d| !d.is_empty()))?;
-    if is_ip_address(desc) {
-        return Some(desc.to_owned());
+    let desc = match flag.filter(|d| !d.is_empty()) {
+        Some(d) => d.to_owned(),
+        None => config.get(OPTIONS, "device").filter(|d| !d.is_empty())?,
+    };
+    if is_ip_address(&desc) {
+        return Some(desc);
     }
-    Some(
-        config
-            .get(ALIASES, &desc.to_lowercase())
-            .unwrap_or(desc)
-            .to_owned(),
-    )
+    config.get(ALIASES, &desc).or(Some(desc))
 }
 
 /// Answers whether an IP given with `-d` is a device (a TCP probe in the binary).

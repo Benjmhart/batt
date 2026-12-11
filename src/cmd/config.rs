@@ -12,9 +12,13 @@ impl From<ConfigError> for UserError {
 }
 
 pub fn run(global: &Global, args: &ConfigCommand) -> Result<(), UserError> {
-    // catt reads the config before any command, so a broken file fails every one.
-    let path = config::config_path()?;
+    // catt reads the config before any command, so a broken file fails every one; a missing home
+    // folder reads as an empty config, so write_config still says DEPRECATED.
     let selected = select_device(global)?;
+    if let ConfigCommand::WriteConfig = args {
+        return Err(ConfigError::Deprecated.into());
+    }
+    let path = config::config_path()?;
     let selected = selected.as_deref();
     // catt's `bool(device)`: an empty `-d` is no device (main also drops it).
     let from_cli = global.device.as_deref().is_some_and(|d| !d.is_empty());
@@ -24,7 +28,7 @@ pub fn run(global: &Global, args: &ConfigCommand) -> Result<(), UserError> {
     };
     let browse = || discovery::browse(discovery::BROWSE_WAIT);
     let result = match args {
-        ConfigCommand::WriteConfig => Err(ConfigError::Deprecated),
+        ConfigCommand::WriteConfig => Err(ConfigError::Deprecated), // returned above
         ConfigCommand::SetDefault => {
             config::set_default_in(&path, selected, from_cli, &ip_up, &browse)
         }

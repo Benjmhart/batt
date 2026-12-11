@@ -108,10 +108,10 @@ fn ac1_missing_reads_empty_and_save_creates_dirs() {
 fn ac2_read() {
     let text = "# top comment\n\n[options]\nDevice = Den TV 2\n; c\n\n[aliases]\nDen = Den TV 2\nx: y\n  # indented comment\n[other]\nKeep=Me Too\n";
     let config = Config::parse(text).unwrap();
-    assert_eq!(config.get("options", "device"), Some("Den TV 2"));
-    assert_eq!(config.get("aliases", "den"), Some("Den TV 2"));
-    assert_eq!(config.get("aliases", "DEN"), Some("Den TV 2"));
-    assert_eq!(config.get("aliases", "x"), Some("y"));
+    assert_eq!(config.get("options", "device").as_deref(), Some("Den TV 2"));
+    assert_eq!(config.get("aliases", "den").as_deref(), Some("Den TV 2"));
+    assert_eq!(config.get("aliases", "DEN").as_deref(), Some("Den TV 2"));
+    assert_eq!(config.get("aliases", "x").as_deref(), Some("y"));
     assert_eq!(
         config.to_ini(),
         "[options]\ndevice = Den TV 2\n\n[aliases]\nden = Den TV 2\nx = y\n\n[other]\nkeep = Me Too\n\n"
@@ -124,7 +124,7 @@ fn ac2_read() {
     // A multi-line value round-trips.
     let multi = "[other]\nk = a\n\tb\n\n[options]\n\n[aliases]\n\n";
     let config = Config::parse(multi).unwrap();
-    assert_eq!(config.get("other", "k"), Some("a\nb"));
+    assert_eq!(config.get("other", "k").as_deref(), Some("a\nb"));
     assert_eq!(config.to_ini(), multi);
     // What configparser refuses is an error, never a dropped line.
     for bad in [
@@ -144,11 +144,18 @@ fn ac2_read() {
 
 #[test]
 fn ac2_other_section_survives_load_save() {
-    let (_dir, path) = cfg_file("[aliases]\nDen = Den TV 2\n[other]\nk = V\n");
+    // `%` text in a section catt never reads (configparser stores it raw) is written back as is,
+    // on a key's first line and on a continuation line.
+    let (_dir, path) =
+        cfg_file("[aliases]\nDen = Den TV 2\n[other]\nk = V\np = 50% %(x)s a%%%b\n\t1%% 2%\n");
     set_default_in(&path, Some("Den TV 2"), true, &ip_up, &browse).unwrap();
     assert_eq!(
         read(&path),
-        "[aliases]\nden = Den TV 2\n\n[other]\nk = V\n\n[options]\ndevice = Den TV 2\n\n"
+        "[aliases]\nden = Den TV 2\n\n[other]\nk = V\np = 50% %(x)s a%%%b\n\t1%% 2%\n\n[options]\ndevice = Den TV 2\n\n"
+    );
+    assert_eq!(
+        Config::load(&path).unwrap().get("other", "p").as_deref(),
+        Some("50% %(x)s a%%b\n1% 2%")
     );
 }
 
@@ -184,9 +191,28 @@ fn ac3_write_text_and_round_trip() {
         "[options]\ndevice = TV 100%%\n\n[aliases]\nkitchen = 192.168.1.50\ntv = Den TV 2\n\n"
     );
     assert_eq!(
-        Config::load(&path).unwrap().get("options", "device"),
+        Config::load(&path)
+            .unwrap()
+            .get("options", "device")
+            .as_deref(),
         Some("TV 100%")
     );
+    // A read-only catt.cfg is refused and left as it was (catt's open("w") fails too).
+    let locked = read(&path);
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms.clone()).unwrap();
+    assert!(matches!(del_default_in(&path), Err(ConfigError::Io { .. })));
+    assert_eq!(read(&path), locked);
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+    // alias_of compares the read (unescaped) value, so the `%` device's alias is found.
+    let percent = || -> Result<Vec<Device>, DiscoveryError> { Ok(vec![dev("TV 100%")]) };
+    set_alias_in(&path, "pc", Some("TV 100%"), true, &ip_up, &percent).unwrap();
+    assert!(read(&path).contains("pc = TV 100%%\n"));
+    del_alias_in(&path, Some("TV 100%"), true, &ip_up, &percent).unwrap();
+    assert!(!read(&path).contains("pc ="));
     assert_eq!(
         std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
         1
@@ -244,7 +270,10 @@ fn ac5_set_default_and_alias() {
     assert_eq!(read(&path), "[options]\ndevice = Den TV 2\n\n[aliases]\n\n");
     set_default_in(&path, Some("192.168.1.68"), true, &ip_up, &no_browse).unwrap();
     assert_eq!(
-        Config::load(&path).unwrap().get("options", "device"),
+        Config::load(&path)
+            .unwrap()
+            .get("options", "device")
+            .as_deref(),
         Some("192.168.1.68")
     );
 
@@ -307,6 +336,27 @@ fn ac5_device_must_be_from_cli_and_exist() {
     assert_eq!(
         msg(set_default_in(&path, Some("Den TV"), true, &ip_up, &browse)),
         "Specified device \"Den TV\" not found"
+    );
+    // Exact match: case counts, and an empty LAN finds nothing.
+    assert_eq!(
+        msg(set_default_in(
+            &path,
+            Some("den tv 2"),
+            true,
+            &ip_up,
+            &browse
+        )),
+        "Specified device \"den tv 2\" not found"
+    );
+    assert_eq!(
+        msg(set_default_in(
+            &path,
+            Some("Den TV 2"),
+            true,
+            &ip_up,
+            &|| Ok(vec![])
+        )),
+        "Specified device \"Den TV 2\" not found"
     );
     assert_eq!(
         msg(set_alias_in(
@@ -372,7 +422,13 @@ fn ac6_deletes() {
         "No alias exists for \"192.168.1.68\", so none deleted"
     );
     del_alias_in(&path, Some("Den TV 2"), true, &ip_up, &browse).unwrap();
-    assert_eq!(Config::load(&path).unwrap().get("aliases", "den"), None);
+    assert_eq!(
+        Config::load(&path)
+            .unwrap()
+            .get("aliases", "den")
+            .as_deref(),
+        None
+    );
     assert_eq!(
         ConfigError::Deprecated.to_string(),
         "DEPRECATED: Please use \"set_default\""

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// Bytes read and written at a time (catt's `copy_byte_range`).
 const CHUNK: usize = 16 * 1024;
@@ -20,6 +20,8 @@ const CHUNK: usize = 16 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 /// How long a client has to send its request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// catt's port range (`random.randrange(45000, 47000)`), so one firewall rule covers both.
+const PORTS: std::ops::Range<u16> = 45000..47000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -50,15 +52,27 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds `ip` on a free port and serves `routes`. `single_request`: one connection (one
-    /// request) is served and the listener closes as it is accepted (catt's `single_req`, for
-    /// images). Must be called inside a tokio runtime; the server stops when dropped.
+    /// Binds `ip` on a free port (a random one in catt's 45000-46999, else any) and serves
+    /// `routes`. `single_request`: one connection (one request) is served and the listener
+    /// closes as it is accepted (catt's `single_req`, for images). Must be called inside a tokio
+    /// runtime; dropping the server stops it and every connection it is serving.
     pub async fn start(
         ip: IpAddr,
         routes: Vec<Route>,
         single_request: bool,
     ) -> Result<Server, ServeError> {
-        let listener = TcpListener::bind((ip, 0)).await.map_err(ServeError::Bind)?;
+        let mut listener = None;
+        for _ in 0..8 {
+            let port = PORTS.start + (random() % u64::from(PORTS.end - PORTS.start)) as u16;
+            if let Ok(l) = TcpListener::bind((ip, port)).await {
+                listener = Some(l);
+                break;
+            }
+        }
+        let listener = match listener {
+            Some(l) => l,
+            None => TcpListener::bind((ip, 0)).await.map_err(ServeError::Bind)?,
+        };
         let addr = listener.local_addr().map_err(ServeError::Bind)?;
         let routes = Arc::new(routes);
         let started = SystemTime::now();
@@ -70,11 +84,14 @@ impl Server {
                 }
                 return;
             }
+            // owned by this task: aborting it (`Drop`) aborts every connection too
+            let mut conns = JoinSet::new();
             loop {
+                while conns.try_join_next().is_some() {}
                 match listener.accept().await {
                     Ok((tcp, _)) => {
                         let routes = Arc::clone(&routes);
-                        tokio::spawn(async move { handle(tcp, &routes, started).await });
+                        conns.spawn(async move { handle(tcp, &routes, started).await });
                     }
                     // e.g. out of file descriptors: wait instead of spinning
                     Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -95,7 +112,10 @@ impl Server {
 
     /// Waits until the server stops by itself (after its one request, when `single_request`).
     pub async fn finished(&mut self) {
-        let _ = (&mut self.task).await;
+        // a JoinHandle polled again after it completed panics
+        if !self.task.is_finished() {
+            let _ = (&mut self.task).await;
+        }
     }
 }
 
@@ -109,6 +129,10 @@ impl Drop for Server {
 /// ponytail: std's per-process random hash keys mixed with the clock, a counter and the pid; a
 /// real CSPRNG (a new crate) if paths must resist more than guessing on a LAN.
 pub fn random_path() -> String {
+    format!("/{:016x}", random())
+}
+
+fn random() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -116,8 +140,7 @@ pub fn random_path() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or_default();
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let h = RandomState::new().hash_one((nanos, n, std::process::id()));
-    format!("/{h:016x}")
+    RandomState::new().hash_one((nanos, n, std::process::id()))
 }
 
 /// catt's content type table (`catt/util.py:60-82`), by the name's extension, any case; `None`

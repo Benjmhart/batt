@@ -38,6 +38,9 @@ pub struct DmrState {
     /// After answering a `LOAD` (and fetching) (17.7): these `MEDIA_STATUS.status[0]` entries,
     /// each pushed in order as an unsolicited status (`requestId` 0).
     pub after_load: Vec<Value>,
+    /// After the `after_load` pushes (17.7): wait this long, then close the app's transport
+    /// (`CLOSE` from it), as when another app replaces it.
+    pub close_after_load: Option<std::time::Duration>,
     /// What `fetch_on_load` got, in order: `None` for a refused connection.
     pub fetched: Vec<Option<(u16, Vec<u8>)>>,
 }
@@ -204,13 +207,14 @@ fn scripted_load(state: &Mutex<DmrState>, transport: &str) -> bool {
 /// A scripted `LOAD`: the reply, then the fetches, then the pushed statuses.
 async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mutex<DmrState>) {
     let id = &load["requestId"];
-    let (fails, media, fetch, after) = {
+    let (fails, media, fetch, after, close) = {
         let s = state.lock().unwrap();
         (
             s.load_fails,
             s.media.clone(),
             s.fetch_on_load.clone(),
             s.after_load.clone(),
+            s.close_after_load,
         )
     };
     if let Some(code) = fails {
@@ -238,5 +242,10 @@ async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mut
     for s in after {
         let push = json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [s] });
         conn.send(transport, NS_MEDIA, &push).await;
+    }
+    if let Some(d) = close {
+        tokio::time::sleep(d).await;
+        conn.send(transport, NS_CONNECTION, &json!({ "type": "CLOSE" }))
+            .await;
     }
 }

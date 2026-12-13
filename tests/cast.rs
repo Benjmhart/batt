@@ -19,6 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const DMR_APP: &str = "CC1AD845";
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// The test wait seam: long enough for a loaded fleet-run host to fetch and push in time.
+const WAIT_MS: u64 = 2000;
 
 /// The DMR running; a `LOAD` is answered with `now` (media session 42), then `after` is pushed.
 async fn dmr(now: &str, after: &[&str], fetch: bool) -> FakeDmr {
@@ -39,7 +41,7 @@ struct Run {
 }
 
 /// `batt -d 127.0.0.1 cast <args>` against the device on `port`, with `stdin` piped in and the
-/// test wait seam (`BATT_TEST_WAIT_MS`) at 300 ms.
+/// test wait seam (`BATT_TEST_WAIT_MS`) at `WAIT_MS`.
 async fn cast(port: u16, args: &[&str], stdin: Option<&str>) -> Run {
     let home = tempfile::tempdir().unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_batt"))
@@ -49,7 +51,7 @@ async fn cast(port: u16, args: &[&str], stdin: Option<&str>) -> Run {
         .env("HOME", home.path())
         .env("APPDATA", home.path())
         .env("BATT_CAST_PORT", port.to_string())
-        .env("BATT_TEST_WAIT_MS", "300")
+        .env("BATT_TEST_WAIT_MS", WAIT_MS.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -294,6 +296,25 @@ async fn ac4_block_on_a_remote_url() {
         (r.code, r.stderr.as_str()),
         (1, "Error: Playback of remote file has failed.\n")
     );
+    // AC1: without -b it returns once the LOAD is answered, never waiting for PLAYING
+    let r = cast(dmr.port(), &["http://h/a.mp3"], None).await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+}
+
+// AC2: after PLAYING the file is served until the session ends, here by the app going away
+// (its transport's CLOSE, which catt sees as UNKNOWN), past any wait
+#[tokio::test]
+async fn ac2_local_file_is_served_until_the_app_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let film = file(dir.path(), "film.mp4", b"film");
+    let dmr = dmr("BUFFERING", &["PLAYING"], true).await;
+    let hold = Duration::from_millis(WAIT_MS * 3 / 2);
+    dmr.state().close_after_load = Some(hold);
+    let start = std::time::Instant::now();
+    let r = cast(dmr.port(), &[&film], None).await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert!(start.elapsed() >= hold, "{:?}", start.elapsed());
+    assert_eq!(dmr.state().fetched, vec![Some((200, b"film".to_vec()))]);
 }
 
 async fn dmr_never_plays() -> FakeDmr {
@@ -417,7 +438,8 @@ async fn get(url: &str, headers: &str) -> Reply {
 #[tokio::test]
 async fn ac3_full_file_and_headers() {
     let bytes = content(50_000);
-    let (_s, url, _dir) = server(&bytes, false).await;
+    let (s, url, _dir) = server(&bytes, false).await;
+    assert!((45000..47000).contains(&s.addr().port()), "{url}");
     let r = get(&url, "").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.body, bytes);

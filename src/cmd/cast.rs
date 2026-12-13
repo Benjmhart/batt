@@ -3,7 +3,7 @@
 
 use super::{Global, UserError, select_device};
 use crate::cli::{CastArgs, StreamType};
-use batt::castv2::{CastError, Incoming, NS_MEDIA};
+use batt::castv2::{AppSession, CastError, Incoming, NS_CONNECTION, NS_MEDIA, NS_RECEIVER};
 use batt::controller::{Controller, ControllerError};
 use batt::discovery::{self, Device, DiscoveryError};
 use batt::serve::{self, Body, Route, ServeError, Server};
@@ -147,7 +147,11 @@ fn plan(
 /// `url_basename`): `http://h/dir/clip.mkv?x=1` is `clip.mkv`.
 fn url_basename(url: &str) -> &str {
     let after_scheme = url.split_once("://").map_or(url, |(_, r)| r);
-    let path = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
+    // the authority ends at the first `/`, `?` or `#`; only a `/` starts a path
+    let path = match after_scheme.find(['/', '?', '#']) {
+        Some(i) if after_scheme[i..].starts_with('/') => &after_scheme[i..],
+        _ => "",
+    };
     let path = path.split(['?', '#']).next().unwrap_or_default();
     path.trim_matches('/')
         .rsplit('/')
@@ -223,13 +227,15 @@ async fn cast(
         load["currentTime"] = t.into();
     }
     let mut watch = Watch {
-        rx: client.subscribe(&[NS_MEDIA]),
+        rx: client.subscribe(&[NS_MEDIA, NS_RECEIVER, NS_CONNECTION]),
+        app: app.clone(),
+        replied: false,
+        session: None,
         state: None,
-        active: false,
     };
     client.send(&app, NS_MEDIA, &load).await?;
     // catt's block_until_active (catt/controllers.py:610-619)
-    match tokio::time::timeout(wait, watch.until(|w| w.active)).await {
+    match tokio::time::timeout(wait, watch.until(|w| w.session.is_some())).await {
         Ok(r) => r?,
         Err(_) => return Err(CastCmdError::NoSession),
     }
@@ -248,42 +254,71 @@ async fn cast(
         let ended = |w: &Watch| matches!(w.state.as_deref(), Some("IDLE" | "UNKNOWN"));
         watch.until(ended).await?;
     } else if let Some(s) = server.as_mut().filter(|_| image) {
-        s.finished().await;
+        // a device that never fetches the image must not hold batt forever
+        if tokio::time::timeout(wait, s.finished()).await.is_err() {
+            return Err(CastCmdError::PlaybackFailed(kind));
+        }
     }
     Ok(())
 }
 
-/// The media session as the device's `MEDIA_STATUS` messages give it, from the `LOAD` on (catt's
-/// `MediaStatusListener`: the state so far counts, `catt/controllers.py:261-283`).
+/// This `LOAD`'s media session as the device's messages give it (catt's `MediaStatusListener`:
+/// the state so far counts, `catt/controllers.py:261-283`). Statuses of other media sessions
+/// are ignored. The app going away (its transport's `CLOSE`, or a `RECEIVER_STATUS` without its
+/// session) is `UNKNOWN`, as pychromecast resets the media status when the app's channel closes.
 struct Watch {
     rx: mpsc::Receiver<Incoming>,
+    app: AppSession,
+    /// The device has answered the `LOAD` (a status with its `requestId`).
+    replied: bool,
+    /// The media session the `LOAD` started: the first one a status names from its reply on.
+    session: Option<i64>,
     state: Option<String>,
-    /// A status has named a media session.
-    active: bool,
 }
 
 impl Watch {
-    /// Reads messages until `done` holds. A `LOAD_FAILED` with an error code ends it (one without
-    /// is ignored, as pychromecast does); so does a closed connection (`Gone`).
+    /// Reads messages until `done` holds. The `LOAD`'s `LOAD_FAILED` with an error code ends it
+    /// (one without is ignored, as pychromecast does); so does a closed connection (`Gone`).
     async fn until(&mut self, done: impl Fn(&Watch) -> bool) -> Result<(), CastCmdError> {
         while !done(self) {
             let Some(m) = self.rx.recv().await else {
                 return Err(CastError::Gone.into());
             };
             let v = &m.json;
-            match v["type"].as_str() {
-                Some("LOAD_FAILED") => {
+            let ours = v["requestId"] == LOAD_REQUEST_ID;
+            match (m.namespace.as_str(), v["type"].as_str()) {
+                (NS_MEDIA, Some("LOAD_FAILED")) if ours => {
                     if let Some(code) = v["detailedErrorCode"].as_i64() {
                         return Err(CastCmdError::LoadFailed(code));
                     }
                 }
-                Some("MEDIA_STATUS") => {
+                (NS_MEDIA, Some("MEDIA_STATUS")) => {
+                    self.replied |= ours;
                     // an empty status list changes nothing (pychromecast's MediaStatus.update)
-                    if let Some(s) = v["status"].as_array().and_then(|s| s.first()) {
+                    for s in v["status"].as_array().into_iter().flatten() {
+                        let id = s["mediaSessionId"].as_i64();
+                        if self.replied && self.session.is_none() {
+                            self.session = id;
+                        }
+                        if id.is_none() || id != self.session {
+                            continue;
+                        }
                         if let Some(p) = s["playerState"].as_str() {
                             self.state = Some(p.to_owned());
                         }
-                        self.active |= s["mediaSessionId"].is_i64();
+                    }
+                }
+                (NS_CONNECTION, Some("CLOSE")) if m.source_id == self.app.transport_id => {
+                    self.state = Some("UNKNOWN".into());
+                }
+                (NS_RECEIVER, Some("RECEIVER_STATUS")) => {
+                    let apps = v["status"]["applications"].as_array();
+                    let running = apps
+                        .into_iter()
+                        .flatten()
+                        .any(|a| a["sessionId"] == self.app.session_id.as_str());
+                    if !running {
+                        self.state = Some("UNKNOWN".into());
                     }
                 }
                 _ => {}
@@ -334,6 +369,8 @@ mod tests {
             "http://h/s.srt",
             "http://h/",
             "http://h",
+            "https://h?f=/v.mp4",
+            "https://h#/a.mp4",
         ] {
             let err = plan(OsStr::new(site), None, no_stdin).unwrap_err();
             assert_eq!(

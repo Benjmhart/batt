@@ -8,7 +8,7 @@
 //! of an IP device is one: its TLS accept fails inside its own task, which is ignored).
 
 use super::fake_device::{CastFake, FakeConn};
-use batt::castv2::{NS_CONNECTION, NS_HEARTBEAT, NS_MEDIA, NS_RECEIVER};
+use batt::castv2::{NS_CONNECTION, NS_HEARTBEAT, NS_MEDIA, NS_RECEIVER, RECEIVER};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -38,11 +38,25 @@ pub struct DmrState {
     /// After answering a `LOAD` (and fetching) (17.7): these `MEDIA_STATUS.status[0]` entries,
     /// each pushed in order as an unsolicited status (`requestId` 0).
     pub after_load: Vec<Value>,
-    /// After the `after_load` pushes (17.7): wait this long, then close the app's transport
-    /// (`CLOSE` from it), as when another app replaces it.
+    /// After the `after_load` pushes (17.7): push a `RECEIVER_STATUS` that still lists the apps
+    /// (as on a volume change), wait this long, then end the app as `app_end` says.
     pub close_after_load: Option<std::time::Duration>,
+    /// How `close_after_load` ends the app (17.7).
+    pub app_end: AppEnd,
     /// What `fetch_on_load` got, in order: `None` for a refused connection.
     pub fetched: Vec<Option<(u16, Vec<u8>)>>,
+}
+
+/// How the app goes away after `close_after_load`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum AppEnd {
+    /// `CLOSE` from the app's transport, as when another app replaces it.
+    #[default]
+    Close,
+    /// A `RECEIVER_STATUS` without the app.
+    Status,
+    /// `CLOSE` from `receiver-0`: the whole connection goes, as when the TV is switched off.
+    Platform,
 }
 
 type Received = Arc<Mutex<Vec<(String, Value)>>>;
@@ -207,7 +221,7 @@ fn scripted_load(state: &Mutex<DmrState>, transport: &str) -> bool {
 /// A scripted `LOAD`: the reply, then the fetches, then the pushed statuses.
 async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mutex<DmrState>) {
     let id = &load["requestId"];
-    let (fails, media, fetch, after, close) = {
+    let (fails, media, fetch, after, close, end) = {
         let s = state.lock().unwrap();
         (
             s.load_fails,
@@ -215,6 +229,7 @@ async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mut
             s.fetch_on_load.clone(),
             s.after_load.clone(),
             s.close_after_load,
+            s.app_end,
         )
     };
     if let Some(code) = fails {
@@ -244,8 +259,21 @@ async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mut
         conn.send(transport, NS_MEDIA, &push).await;
     }
     if let Some(d) = close {
+        let listed = receiver_status(&0.into(), &state.lock().unwrap());
+        conn.send(RECEIVER, NS_RECEIVER, &listed).await;
         tokio::time::sleep(d).await;
-        conn.send(transport, NS_CONNECTION, &json!({ "type": "CLOSE" }))
-            .await;
+        let close = json!({ "type": "CLOSE" });
+        match end {
+            AppEnd::Close => conn.send(transport, NS_CONNECTION, &close).await,
+            AppEnd::Platform => conn.send(RECEIVER, NS_CONNECTION, &close).await,
+            AppEnd::Status => {
+                let gone = {
+                    let mut s = state.lock().unwrap();
+                    s.apps.clear();
+                    receiver_status(&0.into(), &s)
+                };
+                conn.send(RECEIVER, NS_RECEIVER, &gone).await;
+            }
+        }
     }
 }

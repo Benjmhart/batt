@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, UNIX_EPOCH};
-use support::dmr::{DmrState, FakeDmr, app, media};
+use support::dmr::{AppEnd, DmrState, FakeDmr, app, media};
 use support::http::{self, Reply};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -317,6 +317,54 @@ async fn ac2_local_file_is_served_until_the_app_goes() {
     assert_eq!(dmr.state().fetched, vec![Some((200, b"film".to_vec()))]);
 }
 
+// AC2: the app going away by a RECEIVER_STATUS without it ends serving too (one that still lists
+// it, sent first, does not), and so does the whole connection going (the TV switched off): exit 0
+#[tokio::test]
+async fn ac2_local_file_is_served_until_the_status_or_the_tv_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let film = file(dir.path(), "film.mp4", b"film");
+    for end in [AppEnd::Status, AppEnd::Platform] {
+        let dmr = dmr("BUFFERING", &["PLAYING"], true).await;
+        let hold = Duration::from_millis(WAIT_MS * 3 / 2);
+        dmr.state().close_after_load = Some(hold);
+        dmr.state().app_end = end;
+        let start = std::time::Instant::now();
+        let r = cast(dmr.port(), &[&film], None).await;
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{end:?}");
+        assert!(start.elapsed() >= hold, "{end:?} {:?}", start.elapsed());
+    }
+}
+
+// AC2/AC4: only this LOAD's media session counts; another session's PLAYING and IDLE do not
+#[tokio::test]
+async fn ac4_other_media_sessions_are_ignored() {
+    let other = |state: &str| {
+        let mut m = media(state, 0.0, None, None);
+        m["mediaSessionId"] = 7.into();
+        m
+    };
+    let dmr = dmr("BUFFERING", &[], false).await;
+    dmr.state().after_load = vec![other("PLAYING"), other("IDLE")];
+    let r = cast(dmr.port(), &["http://h/a.mp3", "-b"], None).await;
+    assert_eq!(
+        (r.code, r.stderr.as_str()),
+        (1, "Error: Playback of remote file has failed.\n")
+    );
+}
+
+// AC5/AC6: a device that never fetches the image does not hold batt past the wait
+#[tokio::test]
+async fn ac5_image_never_fetched_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = file(dir.path(), "photo.png", b"png");
+    let dmr = dmr_never_plays().await;
+    let r = cast(dmr.port(), &[&photo], None).await;
+    assert_eq!(
+        (r.code, r.stderr.as_str()),
+        (1, "Error: Playback of local file has failed.\n")
+    );
+}
+
 async fn dmr_never_plays() -> FakeDmr {
     dmr("BUFFERING", &[], false).await
 }
@@ -438,8 +486,7 @@ async fn get(url: &str, headers: &str) -> Reply {
 #[tokio::test]
 async fn ac3_full_file_and_headers() {
     let bytes = content(50_000);
-    let (s, url, _dir) = server(&bytes, false).await;
-    assert!((45000..47000).contains(&s.addr().port()), "{url}");
+    let (_s, url, _dir) = server(&bytes, false).await;
     let r = get(&url, "").await;
     assert_eq!(r.status, 200);
     assert_eq!(r.body, bytes);

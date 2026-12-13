@@ -20,8 +20,6 @@ const CHUNK: usize = 16 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 /// How long a client has to send its request head.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
-/// catt's port range (`random.randrange(45000, 47000)`), so one firewall rule covers both.
-const PORTS: std::ops::Range<u16> = 45000..47000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
@@ -52,7 +50,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds `ip` on a free port (a random one in catt's 45000-46999, else any) and serves
+    /// Binds `ip` on a port the OS picks (catt's random 45000-46999 is not needed) and serves
     /// `routes`. `single_request`: one connection (one request) is served and the listener
     /// closes as it is accepted (catt's `single_req`, for images). Must be called inside a tokio
     /// runtime; dropping the server stops it and every connection it is serving.
@@ -61,18 +59,7 @@ impl Server {
         routes: Vec<Route>,
         single_request: bool,
     ) -> Result<Server, ServeError> {
-        let mut listener = None;
-        for _ in 0..8 {
-            let port = PORTS.start + (random() % u64::from(PORTS.end - PORTS.start)) as u16;
-            if let Ok(l) = TcpListener::bind((ip, port)).await {
-                listener = Some(l);
-                break;
-            }
-        }
-        let listener = match listener {
-            Some(l) => l,
-            None => TcpListener::bind((ip, 0)).await.map_err(ServeError::Bind)?,
-        };
+        let listener = TcpListener::bind((ip, 0)).await.map_err(ServeError::Bind)?;
         let addr = listener.local_addr().map_err(ServeError::Bind)?;
         let routes = Arc::new(routes);
         let started = SystemTime::now();

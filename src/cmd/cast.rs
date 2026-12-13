@@ -252,9 +252,15 @@ async fn cast(
             Ok(r) => r?,
         }
         let ended = |w: &Watch| matches!(w.state.as_deref(), Some("IDLE" | "UNKNOWN"));
-        watch.until(ended).await?;
+        match watch.until(ended).await {
+            // the TV switched off or the network gone while playing: pychromecast's UNKNOWN
+            Err(CastCmdError::Cast(CastError::Gone)) => {}
+            r => r?,
+        }
     } else if let Some(s) = server.as_mut().filter(|_| image) {
-        // a device that never fetches the image must not hold batt forever
+        // a device that never fetches the image must not hold batt forever (catt waits on).
+        // ponytail: the wait covers the whole fetch, so an image still being sent after 30 s
+        // fails; time only the accept if large images on slow links matter.
         if tokio::time::timeout(wait, s.finished()).await.is_err() {
             return Err(CastCmdError::PlaybackFailed(kind));
         }

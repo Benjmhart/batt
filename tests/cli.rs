@@ -15,6 +15,26 @@ fn code(args: &[&str]) -> i32 {
 
 /// Every stub command with every flag, long and short. All parse, so each reaches its stub.
 const PARSES: &[&[&str]] = &[
+    &["cast_site", "http://h/"],
+    &["add", "http://h/a"],
+    &["add", "http://h/a", "-n"],
+    &["add", "http://h/a", "--play-next"],
+    &["remove", "http://h/a"],
+    &["clear"],
+    &["save"],
+    &["save", "s.json"],
+    &["restore"],
+    &["restore", "s.json"],
+    &["subs"],
+    &["subs", "2"],
+    &["subs", "-n"],
+    &["subs", "--off"],
+    &["subs", "-l"],
+    &["subs", "--list"],
+];
+
+/// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
+const IMPLEMENTED: &[&[&str]] = &[
     &[
         "cast",
         "http://h/a.mp4",
@@ -68,26 +88,6 @@ const PARSES: &[&[&str]] = &[
         "-v",
         "100",
     ],
-    &["cast_site", "http://h/"],
-    &["add", "http://h/a"],
-    &["add", "http://h/a", "-n"],
-    &["add", "http://h/a", "--play-next"],
-    &["remove", "http://h/a"],
-    &["clear"],
-    &["save"],
-    &["save", "s.json"],
-    &["restore"],
-    &["restore", "s.json"],
-    &["subs"],
-    &["subs", "2"],
-    &["subs", "-n"],
-    &["subs", "--off"],
-    &["subs", "-l"],
-    &["subs", "--list"],
-];
-
-/// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
-const IMPLEMENTED: &[&[&str]] = &[
     &["scan"],
     &["scan", "-j"],
     &["scan", "--json-output"],

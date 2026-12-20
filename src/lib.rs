@@ -8,8 +8,8 @@
 //! [`DEFAULT_MEDIA_RECEIVER`]. The other modules serve the `batt` binary and are hidden from these
 //! docs: they may change without notice.
 //!
-//! Every call is bounded (the client's timeout, set at connect) and safe to drop: a call
-//! cancelled midway leaves the client usable. Errors are [`castv2::CastError`]. The client
+//! Every request to the device is bounded (the client's timeout, set at connect) and safe to
+//! drop: a call cancelled midway leaves the client usable. Errors are [`castv2::CastError`]. The client
 //! accepts any device certificate (Cast devices have no WebPKI one), so connect only to hosts the
 //! user named or discovery found.
 //!
@@ -20,11 +20,12 @@
 //! use std::time::Duration;
 //!
 //! # async fn run() -> Result<(), batt::castv2::CastError> {
-//! let client = CastClient::connect("192.168.1.68", Duration::from_secs(10)).await?;
+//! let client = CastClient::connect("192.168.1.68", Duration::from_secs(30)).await?;
 //! // Joins a running Default Media Receiver session, else launches one.
-//! let deadline = Duration::from_secs(30);
+//! let deadline = Duration::from_secs(10);
 //! let dmr = batt::launch_within(&client, batt::DEFAULT_MEDIA_RECEIVER, deadline).await?;
-//! // Statuses the device pushes on its own arrive here; the stream ends with the connection.
+//! // Statuses the device pushes on its own arrive here once a call (the load) has joined the
+//! // app; the stream ends with the connection.
 //! let mut pushed = client.subscribe(&[NS_MEDIA]);
 //! let req = LoadRequest {
 //!     content_id: "http://192.168.1.10:8010/movie.mp4".into(),
@@ -81,11 +82,13 @@ pub mod controller;
 #[allow(rustdoc::broken_intra_doc_links)]
 pub mod discovery;
 /// The receiver's media queue: add, remove, clear (17.10).
+#[doc(hidden)]
 pub mod queue;
 /// The local file HTTP server for casting files from disk (17.7).
 #[doc(hidden)]
 pub mod serve;
 /// cast_site: a web page on the TV (17.12).
+#[doc(hidden)]
 pub mod site;
 /// save / restore of a device's playback state (17.11).
 #[doc(hidden)]
@@ -102,8 +105,8 @@ pub use state::DEFAULT_MEDIA_RECEIVER;
 /// The version `batt --version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// [`CastClient::launch`] under the caller's own `deadline` (also bounded by the client's
-/// timeout): joins `app_id`'s running session without a `LAUNCH`, else launches it. Past the
+/// [`CastClient::launch`] under the caller's own `deadline`, which can only shorten the client's
+/// timeout (the shorter one applies): joins `app_id`'s running session without a `LAUNCH`, else launches it. Past the
 /// deadline it returns [`CastError::Timeout`] and the client stays usable, though a `LAUNCH`
 /// already sent may still start the app.
 pub async fn launch_within(

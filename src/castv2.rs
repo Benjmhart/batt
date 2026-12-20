@@ -246,8 +246,10 @@ pub struct TextTrack {
     /// Its language tag, e.g. `en`.
     pub language: String,
 }
-/// What `CastClient::load` sends (a buffered stream; `tracks` are WebVTT subtitles).
 
+/// What `CastClient::load` sends (a buffered stream; `tracks` are WebVTT subtitles). The
+/// encoded message must fit `MAX_FRAME`: a larger one is refused with `Protocol` and the
+/// connection stays open.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadRequest {
     /// The media URL the device fetches.
@@ -893,6 +895,8 @@ impl CastClient {
     /// Incoming JSON messages on `namespaces` that answer no waiting request (a reply that
     /// comes after its request timed out or was dropped arrives here too). The stream ends when
     /// the connection closes; a subscriber that falls `QUEUE` messages behind loses messages.
+    /// It does not connect to an app's transport: a device pushes an app's messages only after
+    /// a call on that app (`load`, `media_status`, `send`) has connected to it.
     pub fn subscribe(&self, namespaces: &[&str]) -> mpsc::Receiver<Incoming> {
         let (tx, rx) = mpsc::channel(QUEUE);
         // under the subs lock: a `close` either sees this subscriber or happened before it

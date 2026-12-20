@@ -253,7 +253,7 @@ async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() 
         .await;
         let (_, v) = dev.recv_on(NS_RECEIVER).await;
         assert_eq!(v["type"], "LAUNCH");
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await; // well past the deadline
         dev.send("receiver-0", NS_RECEIVER, &dmr(&v["requestId"]))
             .await;
     };
@@ -293,8 +293,8 @@ async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() 
     assert_eq!(r.unwrap().unwrap().player_state, "PLAYING");
 }
 
-#[tokio::test]
-async fn ac6_the_version_is_0_1_0() {
+#[test]
+fn ac6_the_version_is_0_1_0() {
     let manifest = include_str!("../Cargo.toml");
     assert!(manifest.lines().any(|l| l == r#"version = "0.1.0""#));
     assert_eq!(batt::VERSION, "0.1.0");
@@ -337,4 +337,6 @@ async fn edge_load_failed_is_an_error_and_a_closed_connection_is_typed() {
     };
     let (r, ()) = tokio::join!(client.status(), device);
     assert_eq!(r, Err(CastError::Gone));
+    // and every later call fails the same way, without waiting
+    assert_eq!(client.status().await, Err(CastError::Gone));
 }

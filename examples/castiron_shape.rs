@@ -11,7 +11,8 @@ use batt::castv2::{AppSession, CastClient, CastError, LoadRequest, MediaStatus, 
 use std::time::Duration;
 use tokio::sync::Mutex;
 
-/// castiron's `PLAY_TIMEOUT`: the Default Media Receiver gets this long to start.
+/// castiron's `PLAY_TIMEOUT`: the Default Media Receiver gets this long to start. The client
+/// is connected with it too: `launch_within` can only shorten the client's timeout.
 const PLAY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stand-in for castiron's `MediaSource` (the fields a Cast backend reads).
@@ -47,12 +48,14 @@ struct CastBackend {
 
 impl CastBackend {
     async fn connect(address: &str) -> Result<CastBackend, CastError> {
-        let client = CastClient::connect(address, Duration::from_secs(10)).await?;
+        let client = CastClient::connect(address, PLAY_TIMEOUT).await?;
         let playing = Mutex::new(None);
         Ok(CastBackend { client, playing })
     }
 
-    /// Cancel-safe: dropping it midway leaves the client usable (castiron then calls `stop`).
+    /// Cancel-safe: dropping it midway leaves the client usable (castiron then calls `stop`). A
+    /// `LOAD` already sent may still land; castiron has ended its stream session by then, so the
+    /// TV's fetch fails.
     async fn play(&self, source: MediaSource, start_seconds: f64) -> Result<(), CastError> {
         let dmr = batt::DEFAULT_MEDIA_RECEIVER;
         let app = batt::launch_within(&self.client, dmr, PLAY_TIMEOUT).await?;
@@ -74,9 +77,12 @@ impl CastBackend {
             tracks,
             ..LoadRequest::default()
         };
-        let status = self.client.load(&app, &req).await?;
-        let session = status.map(|s| (app, s.media_session_id));
-        *self.playing.lock().await = session;
+        let Some(status) = self.client.load(&app, &req).await? else {
+            return Err(CastError::Protocol(
+                "the device lists no media session".into(),
+            ));
+        };
+        *self.playing.lock().await = Some((app, status.media_session_id));
         Ok(())
     }
 
@@ -101,20 +107,27 @@ impl CastBackend {
     }
 
     async fn stop(&self) -> Result<(), CastError> {
-        let Some((app, id)) = self.playing.lock().await.take() else {
+        let Some((app, id)) = self.playing.lock().await.clone() else {
             return Ok(());
         };
-        self.client.stop_media(&app, id).await.map(drop)
+        self.client.stop_media(&app, id).await?;
+        *self.playing.lock().await = None; // kept on failure, so a retry stops it
+        Ok(())
     }
 
-    async fn status(&self) -> Option<MediaStatus> {
-        let (app, _) = self.current().await.ok()?;
-        self.client.media_status(&app).await.ok().flatten()
+    /// `Ok(None)` when nothing of ours plays: no `play`, or the media went away or was
+    /// replaced (another sender's cast has another media session id).
+    async fn status(&self) -> Result<Option<MediaStatus>, CastError> {
+        let Some((app, id)) = self.playing.lock().await.clone() else {
+            return Ok(None);
+        };
+        let status = self.client.media_status(&app).await?;
+        Ok(status.filter(|s| s.media_session_id == id))
     }
 
     /// `None` when the device cannot tell now.
     async fn position(&self) -> Option<PositionReport> {
-        let s = self.status().await?;
+        let s = self.status().await.ok().flatten()?;
         Some(PositionReport {
             position: s.current_time,
             duration: s.duration,
@@ -122,8 +135,12 @@ impl CastBackend {
     }
 
     async fn state(&self) -> BackendState {
-        let Some(s) = self.status().await else {
-            return BackendState::Ended; // the app or its media went away
+        let s = match self.status().await {
+            Ok(Some(s)) => s,
+            // the media, the app or the connection went away
+            Ok(None) | Err(CastError::Gone) => return BackendState::Ended,
+            // one missed reply is not an end: castiron gives up after repeated misses
+            Err(_) => return BackendState::Starting,
         };
         match (s.player_state.as_str(), s.idle_reason.as_deref()) {
             ("PLAYING", _) => BackendState::Playing,

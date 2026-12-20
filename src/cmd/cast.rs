@@ -1,5 +1,6 @@
 //! cast (17.7): a direct media URL or a local file in the Default Media Receiver, with catt's
-//! output, waits and errors (`catt/cli.py:252-357`). Site URLs are 17.9's, subtitles 17.8's.
+//! output, waits and errors (`catt/cli.py:252-357`). Site URLs are 17.9's. Subtitles (17.8):
+//! `-s`, or found next to a local video, go into the `LOAD` as one text track.
 
 use super::{Global, UserError, select_device};
 use crate::cli::{CastArgs, StreamType};
@@ -7,6 +8,7 @@ use batt::castv2::{AppSession, CastError, Incoming, NS_CONNECTION, NS_MEDIA, NS_
 use batt::controller::{Controller, ControllerError};
 use batt::discovery::{self, Device, DiscoveryError};
 use batt::serve::{self, Body, Route, ServeError, Server};
+use batt::subs::{self, Source, SubsError, SubsInfo};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
@@ -24,6 +26,8 @@ const WAIT_ENV: &str = "BATT_TEST_WAIT_MS";
 /// drops) reaches the media subscription. The client numbers its own requests from 1, one per
 /// request, so it never reaches this id in one run.
 const LOAD_REQUEST_ID: u64 = 2_000_000_000;
+/// The served subtitles' content type (catt's), whatever the source was.
+const SUBS_MIME: &str = "text/vtt;charset=utf-8";
 
 #[derive(Debug, thiserror::Error)]
 enum CastCmdError {
@@ -35,6 +39,8 @@ enum CastCmdError {
     Cast(#[from] CastError),
     #[error(transparent)]
     Serve(#[from] ServeError),
+    #[error(transparent)]
+    Subs(#[from] SubsError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error(
@@ -64,6 +70,12 @@ pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
     let plan = plan(&args.video_url, args.title.as_deref(), || {
         from_stdin(stdin.lock(), terminal)
     })?;
+    // `-s` wins over the search; a remote video is never searched (`catt/cli.py:309-310`)
+    let subs = match (&args.subtitles, &plan.local) {
+        (Some(s), _) => Some(subs::source(s).map_err(|e| UserError(e.to_string()))?),
+        (None, Some(video)) if !args.no_subs => subs::find(video).map(Source::Local),
+        _ => None,
+    };
     let desc = select_device(global)?;
     let fail = |e: &dyn std::fmt::Display| UserError(e.to_string());
     let device = discovery::find_device(desc.as_deref()).map_err(|e| fail(&e))?;
@@ -76,7 +88,7 @@ pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
         .enable_all()
         .build()
         .map_err(|e| fail(&e))?;
-    rt.block_on(cast(&device, &plan, args, wait))
+    rt.block_on(cast(&device, &plan, subs, args, wait))
         .map_err(|e| fail(&e))
 }
 
@@ -163,12 +175,34 @@ fn say(line: &str) -> Result<(), CastCmdError> {
     Ok(writeln!(std::io::stdout(), "{line}")?)
 }
 
+/// The track's `name`: the subtitle file's stem.
+fn track_name(source: &Source) -> String {
+    let name = match source {
+        Source::Local(p) => p.as_path(),
+        Source::Remote(url) => Path::new(url_basename(url)),
+    };
+    name.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into()
+}
+
 async fn cast(
     device: &Device,
     plan: &Plan,
+    source: Option<Source>,
     args: &CastArgs,
     wait: Duration,
 ) -> Result<(), CastCmdError> {
+    // read (or fetched) before the device is asked anything, off the runtime's thread
+    let sub = match &source {
+        None => None,
+        Some(s) => {
+            let s = s.clone();
+            let loaded = tokio::task::spawn_blocking(move || subs::load(&s, wait)).await;
+            Some(loaded.map_err(std::io::Error::other)??)
+        }
+    };
     let c = Controller::connect(device).await?;
     let client = c.client();
     let app = client.launch(DEFAULT_MEDIA_RECEIVER).await?;
@@ -177,27 +211,53 @@ async fn cast(
         Some(_) => "local",
         None => "remote",
     };
+    let local_ip = || {
+        let ip = device.host.parse().map_err(|_| ServeError::NoLocalAddress);
+        ip.and_then(serve::local_ip)
+    };
+    let sub_path = serve::random_path();
+    let mut track = None;
+    let mut sub_routes = Vec::new();
+    match sub {
+        Some(SubsInfo::Url(url)) => track = Some(url),
+        Some(SubsInfo::Local(bytes)) => sub_routes.push(Route {
+            path: sub_path.clone(),
+            body: Body::Bytes(bytes),
+            content_type: SUBS_MIME.to_owned(),
+        }),
+        None => {}
+    }
     let mut server = None;
     let content_id = match &plan.local {
         None => plan.shown.clone(),
         Some(file) => {
-            let ip = device
-                .host
-                .parse()
-                .map_err(|_| ServeError::NoLocalAddress)
-                .and_then(serve::local_ip)?;
             let path = serve::random_path();
-            let route = Route {
+            let mut routes = vec![Route {
                 path: path.clone(),
                 body: Body::File(file.clone()),
                 content_type: plan.content_type.to_owned(),
-            };
-            let s = Server::start(ip, vec![route], image).await?;
+            }];
+            // the video's server serves the subtitles too, unless it takes one request (an image)
+            let shared = !image && !sub_routes.is_empty();
+            if shared {
+                routes.append(&mut sub_routes);
+            }
+            let s = Server::start(local_ip()?, routes, image).await?;
             let url = s.url(&path);
+            if shared {
+                track = Some(s.url(&sub_path));
+            }
             server = Some(s);
             url
         }
     };
+    // a remote video's (or an image's) subtitles: a server of their own, for one request
+    let mut sub_server = None;
+    if !sub_routes.is_empty() {
+        let s = Server::start(local_ip()?, sub_routes, true).await?;
+        track = Some(s.url(&sub_path));
+        sub_server = Some(s);
+    }
     say(&format!("Casting {kind} file {}...", plan.shown))?;
     let verb = if image { "Showing" } else { "Playing" };
     let name = &device.friendly_name;
@@ -226,12 +286,22 @@ async fn cast(
     if let Some(t) = args.seek_to {
         load["currentTime"] = t.into();
     }
+    // as castv2::load and pychromecast's defaults: one WebVTT track, shown
+    if let (Some(url), Some(source)) = (&track, &source) {
+        load["media"]["tracks"] = json!([{
+            "trackId": 1, "type": "TEXT", "subtype": "SUBTITLES",
+            "trackContentId": url, "trackContentType": "text/vtt",
+            "name": track_name(source), "language": "en-US",
+        }]);
+        load["activeTrackIds"] = json!([1]);
+    }
     let mut watch = Watch {
         rx: client.subscribe(&[NS_MEDIA, NS_RECEIVER, NS_CONNECTION]),
         app: app.clone(),
         replied: false,
         session: None,
         state: None,
+        idle_reason: false,
     };
     client.send(&app, NS_MEDIA, &load).await?;
     // catt's block_until_active (catt/controllers.py:610-619)
@@ -239,7 +309,7 @@ async fn cast(
         Ok(r) => r?,
         Err(_) => return Err(CastCmdError::NoSession),
     }
-    if plan.local.is_some() {
+    if server.is_some() || sub_server.is_some() {
         say("Serving local file(s).")?;
     }
     if !image && (plan.local.is_some() || args.block) {
@@ -265,6 +335,26 @@ async fn cast(
             return Err(CastCmdError::PlaybackFailed(kind));
         }
     }
+    // a remote video: stay until the device fetched its subtitles once (catt joins the
+    // server's thread); its media ending first, or the device going, ends the wait too. An
+    // IDLE without an `idleReason` is a session that has not started yet (Cast media spec),
+    // not an end: the device may still fetch.
+    if let Some(s) = sub_server
+        .as_mut()
+        .filter(|_| plan.local.is_none() && !args.block)
+    {
+        let ended = |w: &Watch| match w.state.as_deref() {
+            Some("IDLE") => w.idle_reason,
+            s => s == Some("UNKNOWN"),
+        };
+        tokio::select! {
+            () = s.finished() => {}
+            r = watch.until(ended) => match r {
+                Err(CastCmdError::Cast(CastError::Gone)) => {}
+                r => r?,
+            },
+        }
+    }
     Ok(())
 }
 
@@ -280,6 +370,8 @@ struct Watch {
     /// The media session the `LOAD` started: the first one a status names from its reply on.
     session: Option<i64>,
     state: Option<String>,
+    /// The last status of the session carried an `idleReason` (an IDLE that is an end).
+    idle_reason: bool,
 }
 
 impl Watch {
@@ -311,6 +403,7 @@ impl Watch {
                         }
                         if let Some(p) = s["playerState"].as_str() {
                             self.state = Some(p.to_owned());
+                            self.idle_reason = s["idleReason"].is_string();
                         }
                     }
                 }

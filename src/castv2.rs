@@ -244,6 +244,17 @@ pub struct MediaStatus {
     pub current_time: f64,
     pub duration: Option<f64>,
     pub idle_reason: Option<String>,
+    /// `media.tracks` (17.8); entries without a `trackId` or `type` are left out.
+    pub tracks: Vec<MediaTrack>,
+}
+
+/// One entry of a media status's `media.tracks` (17.8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaTrack {
+    pub track_id: i64,
+    /// `TEXT`, `AUDIO` or `VIDEO`.
+    pub kind: String,
+    pub name: Option<String>,
 }
 
 /// A JSON message from the device on a subscribed namespace.
@@ -803,6 +814,18 @@ impl CastClient {
         self.media(app, body).await
     }
 
+    /// Shows the text tracks `active_track_ids` (`[]` hides them all) (`EDIT_TRACKS_INFO`, 17.8).
+    pub async fn edit_tracks_info(
+        &self,
+        app: &AppSession,
+        media_session_id: i64,
+        active_track_ids: &[i64],
+    ) -> Result<Option<MediaStatus>, CastError> {
+        let body = json!({ "type": "EDIT_TRACKS_INFO", "mediaSessionId": media_session_id,
+            "activeTrackIds": active_track_ids });
+        self.media(app, body).await
+    }
+
     /// Sends `json` on a custom namespace (e.g. `urn:x-cast:example`) to the app.
     pub async fn send(
         &self,
@@ -874,6 +897,15 @@ fn media_status(v: &Value) -> Option<MediaStatus> {
         current_time: s["currentTime"].as_f64().unwrap_or_default(),
         duration: s["media"]["duration"].as_f64(),
         idle_reason: s["idleReason"].as_str().map(str::to_owned),
+        tracks: (s["media"]["tracks"].as_array().into_iter().flatten())
+            .filter_map(|t| {
+                Some(MediaTrack {
+                    track_id: t["trackId"].as_i64()?,
+                    kind: t["type"].as_str()?.to_owned(),
+                    name: t["name"].as_str().map(str::to_owned),
+                })
+            })
+            .collect(),
     })
 }
 

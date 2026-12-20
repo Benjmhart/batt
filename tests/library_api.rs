@@ -241,7 +241,7 @@ async fn ac4_any_app_by_id_and_a_custom_namespace_through_castv2() {
 #[tokio::test]
 async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() {
     let (client, mut dev) = connected().await;
-    let deadline = Duration::from_millis(300);
+    let deadline = Duration::from_secs(1);
     // the status listing the app comes only after the caller's deadline
     let device = async {
         let (_, v) = dev.recv_on(NS_RECEIVER).await;
@@ -253,7 +253,7 @@ async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() 
         .await;
         let (_, v) = dev.recv_on(NS_RECEIVER).await;
         assert_eq!(v["type"], "LAUNCH");
-        tokio::time::sleep(Duration::from_millis(1500)).await; // well past the deadline
+        tokio::time::sleep(Duration::from_secs(3)).await; // well past the deadline
         dev.send("receiver-0", NS_RECEIVER, &dmr(&v["requestId"]))
             .await;
     };
@@ -264,7 +264,7 @@ async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() 
     };
     let ((r, took), ()) = tokio::join!(launch, device);
     assert_eq!(r, Err(CastError::Timeout));
-    assert!(took < Duration::from_secs(2), "no hang: {took:?}");
+    assert!(took < Duration::from_millis(2500), "no hang: {took:?}");
 
     // the next call on the same client works
     let device = async {
@@ -281,7 +281,7 @@ async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() 
         let (_, v) = dev.recv_on(NS_MEDIA).await;
         assert_eq!(v["type"], "GET_STATUS"); // left unanswered
     };
-    let dropped = tokio::time::timeout(Duration::from_millis(300), client.media_status(&app));
+    let dropped = tokio::time::timeout(Duration::from_secs(1), client.media_status(&app));
     let (r, ()) = tokio::join!(dropped, device);
     assert!(r.is_err(), "the call was dropped");
     let device = async {
@@ -291,6 +291,20 @@ async fn ac5_a_launch_past_its_deadline_times_out_and_the_client_stays_usable() 
     };
     let (r, ()) = tokio::join!(client.media_status(&app), device);
     assert_eq!(r.unwrap().unwrap().player_state, "PLAYING");
+}
+
+#[tokio::test]
+async fn ac5_launch_within_cannot_outlast_the_client_timeout() {
+    let fake = CastFake::start().await;
+    let addr = fake.addr();
+    let short = Duration::from_millis(300);
+    let (client, _dev) = tokio::join!(CastClient::connect(&addr, short), fake.accept());
+    let client = client.unwrap();
+    let started = Instant::now();
+    // the device never answers: the client's 300 ms applies, not the caller's 5 s
+    let r = batt::launch_within(&client, DMR, T).await;
+    assert_eq!(r, Err(CastError::Timeout));
+    assert!(started.elapsed() < T / 2, "{:?}", started.elapsed());
 }
 
 #[test]

@@ -2,8 +2,8 @@
 
 //! castiron's `playback::Backend` shape over batt's library API: `play`, `pause`, `resume`,
 //! `seek`, `stop`, `position` and `state`, with local stand-ins for castiron's `MediaSource`,
-//! `BackendState` and `PositionReport` (no castiron dependency). Documentation that compiles,
-//! not a test suite.
+//! `BackendState` and `PositionReport` (no castiron dependency); `recover` keeps castiron's
+//! default (`Unsupported`). Documentation that compiles, not a test suite.
 //!
 //! `cargo run --example castiron_shape -- <device address> <media URL> [WebVTT URL]`
 
@@ -12,7 +12,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// castiron's `PLAY_TIMEOUT`: the Default Media Receiver gets this long to start. The client
-/// is connected with it too: `launch_within` can only shorten the client's timeout.
+/// is connected with it too, since `launch_within` can only shorten the client's timeout; so a
+/// stalled device also holds a `state()` or `position()` poll this long.
 const PLAY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Stand-in for castiron's `MediaSource` (the fields a Cast backend reads).
@@ -53,9 +54,9 @@ impl CastBackend {
         Ok(CastBackend { client, playing })
     }
 
-    /// Cancel-safe: dropping it midway leaves the client usable (castiron then calls `stop`). A
-    /// `LOAD` already sent may still land; castiron has ended its stream session by then, so the
-    /// TV's fetch fails.
+    /// Cancel-safe: dropping it midway leaves the client usable. Nothing is recorded until the
+    /// `LOAD` answers, so a `LOAD` already sent may still land unrecorded; castiron has ended its
+    /// stream session by then, so the TV's fetch fails.
     async fn play(&self, source: MediaSource, start_seconds: f64) -> Result<(), CastError> {
         let dmr = batt::DEFAULT_MEDIA_RECEIVER;
         let app = batt::launch_within(&self.client, dmr, PLAY_TIMEOUT).await?;
@@ -110,9 +111,14 @@ impl CastBackend {
         let Some((app, id)) = self.playing.lock().await.clone() else {
             return Ok(());
         };
-        self.client.stop_media(&app, id).await?;
-        *self.playing.lock().await = None; // kept on failure, so a retry stops it
-        Ok(())
+        let r = self.client.stop_media(&app, id).await;
+        let mut playing = self.playing.lock().await;
+        // kept only on a timeout, so a retry stops it; an error means the session is gone, and
+        // a `play` that finished meanwhile has its own session
+        if !matches!(r, Err(CastError::Timeout)) && playing.as_ref().map(|(_, i)| *i) == Some(id) {
+            *playing = None;
+        }
+        r.map(drop)
     }
 
     /// `Ok(None)` when nothing of ours plays: no `play`, or the media went away or was

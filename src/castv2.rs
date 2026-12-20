@@ -896,7 +896,8 @@ impl CastClient {
     /// comes after its request timed out or was dropped arrives here too). The stream ends when
     /// the connection closes; a subscriber that falls `QUEUE` messages behind loses messages.
     /// It does not connect to an app's transport: a device pushes an app's messages only after
-    /// a call on that app (`load`, `media_status`, `send`) has connected to it.
+    /// a call on that app (`load`, `media_status`, `send`) has connected to it, and stops
+    /// when the app closes that connection, until another call reconnects.
     pub fn subscribe(&self, namespaces: &[&str]) -> mpsc::Receiver<Incoming> {
         let (tx, rx) = mpsc::channel(QUEUE);
         // under the subs lock: a `close` either sees this subscriber or happened before it

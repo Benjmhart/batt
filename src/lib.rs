@@ -52,7 +52,7 @@
 //!     }
 //!     client.stop_media(&dmr, id).await?;
 //! }
-//! while let Some(message) = pushed.recv().await {
+//! if let Ok(Some(message)) = tokio::time::timeout(deadline, pushed.recv()).await {
 //!     println!("pushed: {}", message.json["status"][0]["playerState"]);
 //! }
 //! # Ok(())
@@ -100,7 +100,8 @@ pub mod subs;
 #[doc(hidden)]
 pub mod ytdlp;
 
-pub use state::DEFAULT_MEDIA_RECEIVER;
+/// The Default Media Receiver's app ID.
+pub const DEFAULT_MEDIA_RECEIVER: &str = state::DEFAULT_MEDIA_RECEIVER;
 
 /// The version `batt --version` prints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -434,11 +434,35 @@ async fn ac5_random_and_no_playlist() {
         ("STUB_JSON_2", video.as_str()),
         ("BATT_TEST_RANDOM_INDEX", "2"),
     ];
-    let r = cast(dmr.port(), &[URL, "-r"], &env, None).await;
+    let args = [URL, "-r", "-n", "-y", "retries=3"];
+    let r = cast(dmr.port(), &args, &env, None).await;
     assert_eq!((r.code, r.stderr.as_str()), (0, ""));
-    assert_eq!(r.runs.len(), 2, "{:?}", r.runs);
-    assert_eq!(r.runs[1].last().unwrap(), "https://site.invalid/watch?v=e2");
+    // the -y flags go to both runs, --no-playlist to the first only
+    let entry = "https://site.invalid/watch?v=e2";
+    let second: Vec<String> = [
+        "-J",
+        "--quiet",
+        "--no-warnings",
+        "--format",
+        STANDARD_FORMAT,
+        "--retries",
+        "3",
+        "--",
+        entry,
+    ]
+    .map(String::from)
+    .into();
+    let first = first_argv(STANDARD_FORMAT, &["--retries", "3", "--no-playlist"], URL);
+    assert_eq!(r.runs, [first, second]);
     the_load(&dmr);
+
+    // an index past the end is an extractor failure, with no second run
+    let env = [
+        ("STUB_JSON", list.as_str()),
+        ("BATT_TEST_RANDOM_INDEX", "9"),
+    ];
+    let r = fails_untouched(&[URL, "-r"], &env, None, "yt-dlp extractor failed").await;
+    assert_eq!(r.runs.len(), 1);
 
     let r = fails_untouched(
         &[URL, "-n"],
@@ -486,10 +510,10 @@ async fn ac6_failures() {
             ],
             "No suitable format was found",
         ),
-        // a single video selects its format in the first run: catt's message too
+        // AC6 as written: a first run's format text is still "Remote resource not found"
         (
             &[("STUB_EXIT", "1"), ("STUB_ERR", format)],
-            "No suitable format was found",
+            "Remote resource not found",
         ),
         (&[("STUB_JSON", &garbage)], "yt-dlp extractor failed"),
     ] {
@@ -510,6 +534,25 @@ async fn ac6_timeout() {
     fails_untouched(&[URL], &env, None, "yt-dlp timed out").await;
     assert!(
         start.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+// AC6: output past the 32 MiB cap fails at once, not at the deadline
+#[tokio::test]
+async fn ac6_output_over_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big.json");
+    std::fs::write(&big, vec![b' '; (32 << 20) + 1024]).unwrap();
+    let start = Instant::now();
+    let env = [
+        ("STUB_JSON", big.to_str().unwrap()),
+        ("BATT_TEST_YTDLP_MS", "30000"),
+    ];
+    fails_untouched(&[URL], &env, None, "yt-dlp extractor failed").await;
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );

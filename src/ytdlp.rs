@@ -23,8 +23,7 @@ pub const DEADLINE: Duration = Duration::from_secs(120);
 /// The content type of every resolved (not `direct`) result (`catt/controllers.py:598`).
 pub const SITE_MIME: &str = "video/mp4";
 const MAX_STDOUT: u64 = 32 << 20;
-// ponytail: stderr is kept only for the format-error text; a yt-dlp writing more than this
-// blocks until the deadline. Drain the rest if that ever happens.
+/// stderr is kept only for the format-error text; the rest is drained and dropped.
 const MAX_STDERR: u64 = 1 << 20;
 const FORMAT_UNAVAILABLE: &str = "Requested format is not available";
 
@@ -52,6 +51,8 @@ pub enum YtdlpError {
 
 /// A device's cast type from its model name, as pychromecast's `CAST_TYPES` gives it (batt's
 /// discovery has the model, not the type): `audio`, `group`, else `cast`.
+// ponytail: pychromecast's static model table only; an audio model missing from it gets the
+// video selector. Read the device's capabilities if that ever matters.
 pub fn cast_type(model: Option<&str>) -> &'static str {
     let model = model.unwrap_or_default().to_ascii_lowercase();
     match model.as_str() {
@@ -197,7 +198,8 @@ struct Info {
     /// `Some(None)`: the key is there with `null`.
     #[serde(default, deserialize_with = "present")]
     duration: Option<Option<f64>>,
-    entries: Option<Vec<Entry>>,
+    /// An unavailable entry can be `null`.
+    entries: Option<Vec<Option<Entry>>>,
     direct: Option<bool>,
     webpage_url_basename: Option<String>,
     subtitles: Option<Languages>,
@@ -307,15 +309,23 @@ async fn run(args: &[String], deadline: Duration) -> Result<Output, YtdlpError> 
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(std::io::Error::other("yt-dlp pipes missing").into());
     };
-    let work = async {
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let (mut out, mut err) = (out.take(MAX_STDOUT + 1), err.take(MAX_STDERR));
-        let (o, e) = tokio::join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr));
-        o?;
-        e?;
-        if stdout.len() as u64 > MAX_STDOUT {
+    let read_out = async {
+        let mut v = Vec::new();
+        out.take(MAX_STDOUT + 1).read_to_end(&mut v).await?;
+        // over the cap: fail now (the child is dropped, so killed), not at the deadline
+        if v.len() as u64 > MAX_STDOUT {
             return Err(YtdlpError::ExtractorFailed);
         }
+        Ok(v)
+    };
+    let read_err = async {
+        let (mut err, mut v) = (err, Vec::new());
+        (&mut err).take(MAX_STDERR).read_to_end(&mut v).await?;
+        tokio::io::copy(&mut err, &mut tokio::io::sink()).await?;
+        Ok::<_, YtdlpError>(v)
+    };
+    let work = async {
+        let (stdout, stderr) = tokio::try_join!(read_out, read_err)?;
         let status = child.wait().await?;
         Ok(Output {
             ok: status.success(),
@@ -329,15 +339,6 @@ async fn run(args: &[String], deadline: Duration) -> Result<Output, YtdlpError> 
         .map_err(|_| YtdlpError::TimedOut)?
 }
 
-/// A failed run's error: the format text, else `other` (`catt/stream_info.py:251,257,272`).
-fn failure(out: &Output, other: YtdlpError) -> YtdlpError {
-    if String::from_utf8_lossy(&out.stderr).contains(FORMAT_UNAVAILABLE) {
-        YtdlpError::NoFormat
-    } else {
-        other
-    }
-}
-
 fn parse(out: &Output) -> Result<Info, YtdlpError> {
     serde_json::from_slice(&out.stdout).map_err(|_| YtdlpError::ExtractorFailed)
 }
@@ -349,8 +350,9 @@ pub async fn resolve(
     random: Option<&dyn Fn(usize) -> usize>,
 ) -> Result<Media, YtdlpError> {
     let first = run(&argv(req, &req.url, true), req.deadline).await?;
+    // AC6 as written: any first-run failure, a format one included (`catt/stream_info.py:251`)
     if !first.ok {
-        return Err(failure(&first, YtdlpError::RemoteNotFound));
+        return Err(YtdlpError::RemoteNotFound);
     }
     let info = parse(&first)?;
     let Some(entries) = info.entries else {
@@ -362,11 +364,15 @@ pub async fn resolve(
     let i = random.map_or(0, |r| r(entries.len()));
     let url = entries
         .get(i)
-        .and_then(|e| e.url.as_deref())
+        .and_then(|e| e.as_ref()?.url.as_deref())
         .ok_or(YtdlpError::ExtractorFailed)?;
     let second = run(&argv(req, url, false), req.deadline).await?;
     if !second.ok {
-        return Err(failure(&second, YtdlpError::ExtractorFailed));
+        let format = String::from_utf8_lossy(&second.stderr).contains(FORMAT_UNAVAILABLE);
+        return Err(match format {
+            true => YtdlpError::NoFormat,
+            false => YtdlpError::ExtractorFailed,
+        });
     }
     media(parse(&second)?, random.is_none())
 }
@@ -503,6 +509,8 @@ mod tests {
             (m.title.as_str(), m.content_type),
             ("a.b", "video/x-matroska")
         );
+        let list = info(r#"{"entries":[null,{"url":"e1"}]}"#).entries.unwrap();
+        assert!(list[0].is_none() && list[1].is_some());
         assert!(matches!(
             media(info(r#"{"title":"no url"}"#), false),
             Err(YtdlpError::ExtractorFailed)

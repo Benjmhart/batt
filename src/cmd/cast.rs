@@ -81,7 +81,7 @@ pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
     let mut plan = plan(&args.video_url, args.title.as_deref(), || {
         from_stdin(stdin.lock(), terminal)
     })?;
-    // `-y` is checked before anything runs or any device is asked
+    // `-y` is checked before anything runs or any device is asked; a direct URL ignores it (17.7 AC4)
     let ytdl = match plan.site {
         true => Some(ytdl_options(args).map_err(|e| fail(&e))?),
         false => None,
@@ -108,12 +108,9 @@ pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
         false => Some(find()?),
     };
     if let Some((format, flags)) = ytdl {
-        let model = device.as_ref().and_then(|d| d.model_name.as_deref());
         let req = ytdlp::Request {
             url: plan.shown.clone(),
-            format: format.unwrap_or_else(|| {
-                ytdlp::format_selector(ytdlp::cast_type(model), model).to_owned()
-            }),
+            format: selector(format, device.as_ref()),
             flags,
             no_playlist: args.no_playlist,
             deadline: env_ms(YTDLP_WAIT_ENV).unwrap_or(ytdlp::DEADLINE),
@@ -146,6 +143,12 @@ pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
     };
     rt.block_on(cast(&device, &plan, subs, args, wait))
         .map_err(|e| fail(&e))
+}
+
+/// `-y format=`, else catt's selector for the device's model (`None`: an IP device, standard).
+fn selector(format: Option<String>, device: Option<&Device>) -> String {
+    let model = device.and_then(|d| d.model_name.as_deref());
+    format.unwrap_or_else(|| ytdlp::format_selector(ytdlp::cast_type(model), model).to_owned())
 }
 
 /// A test seam's milliseconds from the environment.
@@ -538,6 +541,30 @@ mod tests {
             (p.shown.as_str(), p.title.as_str()),
             ("http://h/x/clip.webm", "clip")
         );
+    }
+
+    // AC3: the found device record's model picks the selector; `-y format=` replaces it
+    #[test]
+    fn selector_from_the_device_record() {
+        let device = |model: &str| Device {
+            host: "10.0.0.2".into(),
+            port: 8009,
+            uuid: None,
+            model_name: Some(model.into()),
+            friendly_name: "TV".into(),
+            manufacturer: None,
+        };
+        for (model, want) in [
+            ("Chromecast", ytdlp::STANDARD_FORMAT),
+            ("Chromecast Audio", ytdlp::AUDIO_FORMAT),
+            ("Google Cast Group", ytdlp::AUDIO_FORMAT),
+            ("Chromecast Ultra", ytdlp::ULTRA_FORMAT),
+        ] {
+            assert_eq!(selector(None, Some(&device(model))), want, "{model}");
+        }
+        assert_eq!(selector(None, None), ytdlp::STANDARD_FORMAT);
+        let ultra = device("Chromecast Ultra");
+        assert_eq!(selector(Some("worst".into()), Some(&ultra)), "worst");
     }
 
     #[test]

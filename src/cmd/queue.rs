@@ -2,14 +2,14 @@
 //! only, `catt/cli.py:402-446`). Argument errors, then the URL's resolution, then the device
 //! state, then the queue messages.
 
+use super::cast::{direct_type, from_stdin, url_basename};
 use super::{Global, UserError, select_device};
 use crate::cli::QueueCommand;
 use batt::controller::Controller;
 use batt::discovery::{self, Device};
 use batt::queue;
-use batt::serve;
 use batt::ytdlp::{self, YtdlpError};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 /// A URL argument, resolved: what `add` inserts and what both commands print.
@@ -98,44 +98,6 @@ fn url_arg(
         ));
     }
     Ok(url)
-}
-
-/// `-` as catt reads it: stdin trimmed, unless stdin is a terminal (as `cmd/cast.rs`).
-fn from_stdin(mut stdin: impl Read, terminal: bool) -> Result<String, UserError> {
-    if terminal {
-        return Err(UserError("No input received from stdin".into()));
-    }
-    let mut bytes = Vec::new();
-    stdin
-        .read_to_end(&mut bytes)
-        .map_err(|e| UserError(e.to_string()))?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
-}
-
-/// A direct media URL's content type: its path's extension is a known video, audio or image
-/// type (as `cmd/cast.rs`); `None` is a site URL, for yt-dlp.
-fn direct_type(url: &str) -> Option<&'static str> {
-    serve::known_mime(url_basename(url)).filter(|m| {
-        ["video/", "audio/", "image/"]
-            .iter()
-            .any(|k| m.starts_with(k))
-    })
-}
-
-/// The last segment of the URL's path, without query or fragment (yt-dlp's `url_basename`, as
-/// `cmd/cast.rs`).
-fn url_basename(url: &str) -> &str {
-    let after_scheme = url.split_once("://").map_or(url, |(_, r)| r);
-    // the authority ends at the first `/`, `?` or `#`; only a `/` starts a path
-    let path = match after_scheme.find(['/', '?', '#']) {
-        Some(i) if after_scheme[i..].starts_with('/') => &after_scheme[i..],
-        _ => "",
-    };
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    path.trim_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
 }
 
 /// A direct URL as it is; a site URL through `yt-dlp --no-playlist`, where a playlist (one

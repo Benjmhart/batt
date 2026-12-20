@@ -195,7 +195,8 @@ pub struct Media {
 
 #[derive(Debug, Deserialize)]
 struct Info {
-    /// Any JSON value: an extractor may give a number, which must not fail the whole parse.
+    /// Any JSON value: an extractor may give a number, which must not fail the whole parse; only
+    /// a string or a number becomes `Media.id`.
     id: Option<serde_json::Value>,
     url: Option<String>,
     title: Option<String>,
@@ -280,9 +281,10 @@ fn media(info: Info, first_of_playlist: bool) -> Result<Media, YtdlpError> {
         _ => (info.title.unwrap_or_default(), SITE_MIME),
     };
     Ok(Media {
-        id: info.id.map(|v| match v {
-            serde_json::Value::String(s) => s,
-            other => other.to_string(),
+        id: info.id.and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
         }),
         url,
         title,
@@ -514,6 +516,8 @@ mod tests {
         assert_eq!(m.id.as_deref(), Some("v1"));
         let m = media(info(r#"{"id":123,"url":"u"}"#), false).unwrap();
         assert_eq!(m.id.as_deref(), Some("123"));
+        let m = media(info(r#"{"id":true,"url":"u"}"#), false).unwrap();
+        assert_eq!(m.id, None);
         assert_eq!(media(info(r#"{"url":"u"}"#), false).unwrap().live, None);
         let direct = r#"{"url":"u","title":"x","direct":true,"webpage_url_basename":"a.b.mkv"}"#;
         let m = media(info(direct), false).unwrap();

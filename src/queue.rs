@@ -151,12 +151,16 @@ pub async fn remove(client: &CastClient, s: &Session, source: &str) -> Result<()
 /// Removes every item of the queue; an empty or absent queue sends nothing. Like `remove`, it
 /// sees only the first [`crate::castv2::MAX_QUEUE_IDS`] ids.
 pub async fn clear(client: &CastClient, s: &Session) -> Result<(), QueueError> {
+    // ponytail: `queue_item_ids` cuts a longer queue at its cap, so its tail is left; page or
+    // fail if a real queue ever nears it (a reply of 10 000 ids already nears the 64 KiB frame)
     let ids = client.queue_item_ids(&s.app, s.media_session_id).await;
     remove_ids(client, s, &ids.map_err(rejected)?).await
 }
 
 /// `QUEUE_REMOVE` for `ids`, [`IDS_PER_REMOVE`] at a time; none sends nothing.
 async fn remove_ids(client: &CastClient, s: &Session, ids: &[i64]) -> Result<(), QueueError> {
+    // ponytail: the Cast queue has no atomic remove; a rejected later part leaves the earlier
+    // ones removed, and an item added after the read survives
     for chunk in ids.chunks(IDS_PER_REMOVE) {
         let sent = client.queue_remove(&s.app, s.media_session_id, chunk).await;
         sent.map_err(rejected)?;

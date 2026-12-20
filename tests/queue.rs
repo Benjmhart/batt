@@ -219,8 +219,10 @@ async fn ac2_play_next() {
         (Some(1), None, None),
         (None, Some(vec![1, 2, 3]), None),
     ] {
+        // the long form once, on the mid-queue case
+        let flag = if want == Some(2) { "--play-next" } else { "-n" };
         let dmr = dmr(current, ids.clone(), vec![]).await;
-        let r = batt(dmr.port(), &["add", "-n", DIRECT], &[]).await;
+        let r = batt(dmr.port(), &["add", flag, DIRECT], &[]).await;
         assert_run(&r, 0, "Adding video id \"b\" to the queue.\n", "");
         let all = dmr.take();
         let _ = one(&all, "QUEUE_GET_ITEM_IDS");
@@ -254,7 +256,7 @@ async fn ac3_remove_matching_items() {
     );
 }
 
-// AC3: a long queue is read in parts; a match in the second part is found
+// AC3: a long queue is read in parts; a match in a later part (the third) is found
 #[tokio::test]
 async fn ac3_remove_from_a_long_queue() {
     let ids: Vec<i64> = (1..=25).collect();

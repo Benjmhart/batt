@@ -1,14 +1,16 @@
 //! cast (17.7): a direct media URL or a local file in the Default Media Receiver, with catt's
-//! output, waits and errors (`catt/cli.py:252-357`). Site URLs are 17.9's. Subtitles (17.8):
-//! `-s`, or found next to a local video, go into the `LOAD` as one text track.
+//! output, waits and errors (`catt/cli.py:252-357`). Subtitles (17.8): `-s`, or found next to a
+//! local video, go into the `LOAD` as one text track. Site URLs (17.9) are resolved by `yt-dlp`
+//! (`batt::ytdlp`) before the device is touched, and play in the same receiver.
 
 use super::{Global, UserError, select_device};
-use crate::cli::{CastArgs, StreamType};
+use crate::cli::{CastArgs, StreamType, YtdlValue};
 use batt::castv2::{AppSession, CastError, Incoming, NS_CONNECTION, NS_MEDIA, NS_RECEIVER};
 use batt::controller::{Controller, ControllerError};
 use batt::discovery::{self, Device, DiscoveryError};
 use batt::serve::{self, Body, Route, ServeError, Server};
 use batt::subs::{self, Source, SubsError, SubsInfo};
+use batt::ytdlp::{self, Media};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
@@ -28,6 +30,10 @@ const WAIT_ENV: &str = "BATT_TEST_WAIT_MS";
 const LOAD_REQUEST_ID: u64 = 2_000_000_000;
 /// The served subtitles' content type (catt's), whatever the source was.
 const SUBS_MIME: &str = "text/vtt;charset=utf-8";
+/// Test seam: milliseconds that replace `ytdlp::DEADLINE`.
+const YTDLP_WAIT_ENV: &str = "BATT_TEST_YTDLP_MS";
+/// Test seam: the playlist index `-r` takes, instead of a random one.
+const RANDOM_ENV: &str = "BATT_TEST_RANDOM_INDEX";
 
 #[derive(Debug, thiserror::Error)]
 enum CastCmdError {
@@ -62,14 +68,24 @@ struct Plan {
     local: Option<PathBuf>,
     content_type: &'static str,
     title: String,
+    /// A site URL, for `yt-dlp` (17.9).
+    site: bool,
+    /// The site URL as `yt-dlp` resolved it.
+    resolved: Option<Media>,
 }
 
 pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
+    let fail = |e: &dyn std::fmt::Display| UserError(e.to_string());
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
-    let plan = plan(&args.video_url, args.title.as_deref(), || {
+    let mut plan = plan(&args.video_url, args.title.as_deref(), || {
         from_stdin(stdin.lock(), terminal)
     })?;
+    // `-y` is checked before anything runs or any device is asked
+    let ytdl = match plan.site {
+        true => Some(ytdl_options(args).map_err(|e| fail(&e))?),
+        false => None,
+    };
     // `-s` wins over the search; a remote video is never searched (`catt/cli.py:309-310`)
     let subs = match (&args.subtitles, &plan.local) {
         (Some(s), _) => Some(subs::source(s).map_err(|e| UserError(e.to_string()))?),
@@ -77,19 +93,77 @@ pub fn run(global: &Global, args: &CastArgs) -> Result<(), UserError> {
         _ => None,
     };
     let desc = select_device(global)?;
-    let fail = |e: &dyn std::fmt::Display| UserError(e.to_string());
-    let device = discovery::find_device(desc.as_deref()).map_err(|e| fail(&e))?;
-    let wait = std::env::var(WAIT_ENV)
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .map_or(WAIT, Duration::from_millis);
+    let find = || discovery::find_device(desc.as_deref()).map_err(|e| fail(&e));
+    let wait = env_ms(WAIT_ENV).unwrap_or(WAIT);
     // main builds no runtime (17.1), so each run has its own.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| fail(&e))?;
+    // an IP device's probe connects, and its model is unknown anyway: resolve before it. A
+    // device found by name (mDNS, no connection) gives its model to the format choice.
+    let ip_given = desc.as_deref().is_some_and(discovery::is_ip_address);
+    let device = match plan.site && ip_given {
+        true => None,
+        false => Some(find()?),
+    };
+    if let Some((format, flags)) = ytdl {
+        let model = device.as_ref().and_then(|d| d.model_name.as_deref());
+        let req = ytdlp::Request {
+            url: plan.shown.clone(),
+            format: format.unwrap_or_else(|| {
+                ytdlp::format_selector(ytdlp::cast_type(model), model).to_owned()
+            }),
+            flags,
+            no_playlist: args.no_playlist,
+            deadline: env_ms(YTDLP_WAIT_ENV).unwrap_or(ytdlp::DEADLINE),
+        };
+        // ponytail: the test seam replaces the random pick; an index past the end is an
+        // extractor failure, as a missing entry is
+        let random = |len: usize| match std::env::var(RANDOM_ENV).map(|v| v.parse()) {
+            Ok(Ok(i)) => i,
+            _ => ytdlp::random_index(len),
+        };
+        let pick: Option<&dyn Fn(usize) -> usize> = args.random_play.then_some(&random);
+        let media = rt
+            .block_on(ytdlp::resolve(&req, pick))
+            .map_err(|e| fail(&e))?;
+        if media.first_of_playlist {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Warning: Playlist playback not possible, playing first video."
+            );
+        }
+        if args.title.is_none() {
+            plan.title = media.title.clone();
+        }
+        plan.content_type = media.content_type;
+        plan.resolved = Some(media);
+    }
+    let device = match device {
+        Some(d) => d,
+        None => find()?,
+    };
     rt.block_on(cast(&device, &plan, subs, args, wait))
         .map_err(|e| fail(&e))
+}
+
+/// A test seam's milliseconds from the environment.
+fn env_ms(name: &str) -> Option<Duration> {
+    let ms = std::env::var(name).ok()?.parse().ok()?;
+    Some(Duration::from_millis(ms))
+}
+
+/// The `-y` options as `yt-dlp` flags: the `--format` they set and the rest.
+fn ytdl_options(args: &CastArgs) -> Result<(Option<String>, Vec<String>), ytdlp::YtdlpError> {
+    ytdlp::options(args.ytdl_option.iter().map(|o| {
+        let value = match &o.value {
+            YtdlValue::List(l) => ytdlp::Value::List(l),
+            YtdlValue::Bool(b) => ytdlp::Value::Bool(*b),
+            YtdlValue::Str(s) => ytdlp::Value::Str(s),
+        };
+        (o.key.as_str(), value)
+    }))
 }
 
 /// `-` as catt reads it: stdin trimmed, unless stdin is a terminal (`catt/cli.py:90-95`).
@@ -105,7 +179,7 @@ fn from_stdin(mut stdin: impl Read, terminal: bool) -> Result<String, UserError>
 }
 
 /// catt's URL argument checks (`catt/cli.py:89-101`) and the split between a direct media URL
-/// (its path's extension is a known media or image type) and a site URL (17.9's).
+/// (its path's extension is a known media or image type) and a site URL (for `yt-dlp`).
 fn plan(
     arg: &OsStr,
     title: Option<&str>,
@@ -126,20 +200,18 @@ fn plan(
     };
     if text.contains("://") {
         let base = url_basename(&text);
-        let content_type = serve::known_mime(base)
-            .filter(|m| {
-                ["video/", "audio/", "image/"]
-                    .iter()
-                    .any(|k| m.starts_with(k))
-            })
-            .ok_or_else(|| {
-                UserError("Site URLs need yt-dlp support, which is not built yet".into())
-            })?;
+        let direct = serve::known_mime(base).filter(|m| {
+            ["video/", "audio/", "image/"]
+                .iter()
+                .any(|k| m.starts_with(k))
+        });
         return Ok(Plan {
             title: title(Path::new(base)),
             shown: text,
             local: None,
-            content_type,
+            content_type: direct.unwrap_or(ytdlp::SITE_MIME),
+            site: direct.is_none(),
+            resolved: None,
         });
     }
     let path = PathBuf::from(&arg);
@@ -152,6 +224,8 @@ fn plan(
         title: title(&path),
         shown: text,
         local: Some(path),
+        site: false,
+        resolved: None,
     })
 }
 
@@ -229,7 +303,10 @@ async fn cast(
     }
     let mut server = None;
     let content_id = match &plan.local {
-        None => plan.shown.clone(),
+        None => plan
+            .resolved
+            .as_ref()
+            .map_or_else(|| plan.shown.clone(), |m| m.url.clone()),
         Some(file) => {
             let path = serve::random_path();
             let mut routes = vec![Route {
@@ -265,10 +342,11 @@ async fn cast(
     if let Some(level) = args.volume {
         c.volume(level).await?;
     }
-    let stream_type = match args.stream_type {
-        Some(StreamType::None) => "NONE",
-        Some(StreamType::Live) => "LIVE",
-        Some(StreamType::Buffered) | None => "BUFFERED",
+    let live = plan.resolved.as_ref().and_then(|m| m.live);
+    let stream_type = match (args.stream_type, live) {
+        (Some(StreamType::None), _) => "NONE",
+        (Some(StreamType::Live), _) | (None, Some(true)) => "LIVE",
+        (Some(StreamType::Buffered), _) | (None, Some(false) | None) => "BUFFERED",
     };
     let mut load = json!({
         "type": "LOAD",
@@ -294,6 +372,20 @@ async fn cast(
             "name": track_name(source), "language": "en-US",
         }]);
         load["activeTrackIds"] = json!([1]);
+    } else if let Some(m) = plan.resolved.as_ref().filter(|m| !m.tracks.is_empty()) {
+        // a site's own WebVTT tracks, none shown (`catt/stream_info.py:67-100`); `-s` replaces them
+        let tracks: Vec<_> = m
+            .tracks
+            .iter()
+            .map(|t| {
+                json!({
+                    "trackId": t.id, "type": "TEXT", "subtype": "SUBTITLES",
+                    "trackContentId": t.url, "trackContentType": "text/vtt",
+                    "name": t.name, "language": t.lang,
+                })
+            })
+            .collect();
+        load["media"]["tracks"] = tracks.into();
     }
     let mut watch = Watch {
         rx: client.subscribe(&[NS_MEDIA, NS_RECEIVER, NS_CONNECTION]),
@@ -458,6 +550,8 @@ mod tests {
                 local: None,
                 content_type: "video/x-matroska",
                 title: "clip".into(),
+                site: false,
+                resolved: None,
             }
         );
         let p = plan(OsStr::new("http://h/a.JPG"), Some("T"), no_stdin).unwrap();
@@ -471,12 +565,9 @@ mod tests {
             "https://h?f=/v.mp4",
             "https://h#/a.mp4",
         ] {
-            let err = plan(OsStr::new(site), None, no_stdin).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Site URLs need yt-dlp support, which is not built yet",
-                "{site}"
-            );
+            let p = plan(OsStr::new(site), None, no_stdin).unwrap();
+            assert!(p.site, "{site}");
+            assert_eq!((p.shown.as_str(), p.local), (site, None), "{site}");
         }
         assert_eq!(url_basename("http://h/dir/"), "dir");
     }

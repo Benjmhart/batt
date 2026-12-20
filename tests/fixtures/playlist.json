@@ -1,0 +1,5 @@
+{"_type": "playlist", "id": "pl", "title": "A List", "entries": [
+  {"_type": "url", "url": "https://site.invalid/watch?v=e0", "title": "E0"},
+  {"_type": "url", "url": "https://site.invalid/watch?v=e1", "title": "E1"},
+  {"_type": "url", "url": "https://site.invalid/watch?v=e2", "title": "E2"}
+]}

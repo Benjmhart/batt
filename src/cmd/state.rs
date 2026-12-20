@@ -173,34 +173,43 @@ fn restore(global: &Global, path: Option<&Path>) -> Result<(), Failure> {
     };
     let desc = select_device(global)?;
     let device = discovery::find_device(desc.as_deref())?;
-    let rt = runtime()?;
-    // device errors come before file errors (catt/cli.py:648-655)
-    let c = rt.block_on(Controller::connect(&device))?;
-    let key = path.is_none().then_some(device.friendly_name.as_str());
-    let data = state::read(&file, key)?;
-    // catt fails on a missing `content_id` (a KeyError); batt never sends a LOAD without one
-    let content_id = text(&data, "content_id").ok_or(StateError::Invalid)?;
-    say(&saved_status(&data))?;
-    say("Restoring...")?;
-    let req = LoadRequest {
-        content_id,
-        // catt's default content type; no subtitles (catt/controllers.py:598, :621-627)
-        content_type: "video/mp4".into(),
-        title: text(&data, "title").unwrap_or_default(),
-        current_time: data["current_time"].as_f64().unwrap_or_default(),
-        autoplay: true,
-        ..LoadRequest::default()
-    };
-    rt.block_on(async {
+    // one `block_on` for the whole run: the connection's tasks are polled while the file is read
+    runtime()?.block_on(async {
+        // device errors come before file errors (catt/cli.py:648-655)
+        let c = Controller::connect(&device).await?;
+        let key = path.is_none().then_some(device.friendly_name.as_str());
+        let data = state::read(&file, key)?;
+        // catt fails on a missing `content_id` (a KeyError); batt never sends a LOAD without one
+        let content_id = text(&data, "content_id").ok_or(StateError::Invalid)?;
+        say(&saved_status(&data))?;
+        say("Restoring...")?;
+        let req = LoadRequest {
+            content_id,
+            // catt's default content type; no subtitles (catt/controllers.py:598, :621-627)
+            content_type: "video/mp4".into(),
+            title: text(&data, "title").unwrap_or_default(),
+            current_time: data["current_time"].as_f64().unwrap_or_default(),
+            autoplay: true,
+            ..LoadRequest::default()
+        };
         let app = c.client().launch(DEFAULT_MEDIA_RECEIVER).await?;
         // a refused LOAD (`LOAD_FAILED`, `INVALID_REQUEST`) starts no session: catt waits out its
-        // 30 s for one and says so
+        // 30 s for one and says so.
+        // ponytail: the LOAD reply is taken as final, no 30 s poll for a session it lacks
         match c.client().load(&app, &req).await {
             Ok(Some(_)) => Ok(()),
-            Ok(None) | Err(CastError::Protocol(_)) => Err(Failure::NoSession),
+            Ok(None) => Err(Failure::NoSession),
+            Err(CastError::Protocol(m)) if refused(&m) => Err(Failure::NoSession),
             Err(e) => Err(e.into()),
         }
     })
+}
+
+/// `load`'s error for a LOAD the device answered with a refusal (castv2 `expect`).
+fn refused(msg: &str) -> bool {
+    ["LOAD_FAILED ", "LOAD_CANCELLED ", "INVALID_REQUEST "]
+        .iter()
+        .any(|t| msg.starts_with(t))
 }
 
 /// click's `Path(exists=True)` check: a usage error, exit 2.
@@ -291,6 +300,14 @@ mod tests {
             image.ends_with("Volume: 28\nVolume muted: False"),
             "{image}"
         );
+    }
+
+    #[test]
+    fn only_a_refusal_is_a_missing_session() {
+        assert!(refused("LOAD_FAILED reply: "));
+        assert!(refused("INVALID_REQUEST reply: INVALID_MEDIA_SESSION_ID"));
+        assert!(!refused("wire type 7"));
+        assert!(!refused("time NaN is not finite"));
     }
 
     #[test]

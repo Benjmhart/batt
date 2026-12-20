@@ -123,6 +123,23 @@ async fn ac1_save_to_the_config_folder_and_to_a_path() {
         json!({ "Den TV": other, NAME: { "controller": "default", "data": saved() } })
     );
 
+    // the temporary file is gone
+    let names: Vec<_> = std::fs::read_dir(home.path().join("catt"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["state.json"]);
+
+    // a new PATH: no question
+    let new = home.path().join("new.json");
+    let r = batt(d.port(), home.path(), &["save", new.to_str().unwrap()], "").await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert_eq!(r.stdout, format!("{STATUS}Saving...\n"));
+    assert_eq!(
+        parse(&new),
+        json!({ "*": { "controller": "default", "data": saved() } })
+    );
+
     // PATH: the `*` key, and the old contents are gone
     let path = home.path().join("s.json");
     std::fs::write(&path, r#"{"old": {"controller": "default", "data": {}}}"#).unwrap();
@@ -324,8 +341,13 @@ async fn ac5_restore_errors() {
         std::fs::write(&path, bad).unwrap();
         let r = run(vec!["restore".into(), p.clone()]).await;
         assert_eq!((r.code, r.stderr.as_str()), (1, invalid), "{bad:?}");
-        // read only after the device answered
-        assert!(!d.take().is_empty(), "{bad:?}");
+        // read only after the device answered, and nothing launched or loaded
+        let sent = d.take();
+        assert!(!sent.is_empty(), "{bad:?}");
+        let acted = sent
+            .iter()
+            .any(|(_, v)| v["type"] == "LAUNCH" || v["type"] == "LOAD");
+        assert!(!acted, "{bad:?}: {sent:?}");
     }
     // device errors come first: no device at that port, the same invalid file
     let r = batt(1, home.path(), &["restore", &p], "").await;

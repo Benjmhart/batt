@@ -77,19 +77,40 @@ pub fn write(path: &Path, key: &str, data: Value, replace: bool) -> Result<(), S
         .iter()
         .map(|(k, v)| format!("{}: {v}", Value::from(k.as_str())))
         .collect();
-    let text = format!("{{{}}}", body.join(", "));
+    let text = ascii(&format!("{{{}}}", body.join(", ")));
     if replace {
         // catt truncates PATH in place (a symlink stays one)
         std::fs::write(path, text)?;
         return Ok(());
     }
-    // state.json holds every device's save: a failed write must not lose them
+    // state.json holds every device's save: a failed write must not lose them. A symlinked
+    // state.json stays one (the rename goes to its target).
     // ponytail: no lock, two concurrent saves can still drop one entry (catt has the same race)
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let done = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &target));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(done?)
+}
+
+/// Python's `json.dump` (`ensure_ascii`): every non-ASCII character as `\uXXXX` (UTF-16, so a
+/// surrogate pair above U+FFFF). catt reads the file in the locale's encoding, not always UTF-8.
+/// JSON text has non-ASCII characters only inside strings, so the whole text can be escaped.
+fn ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// A JSON object's entries in file order (serde_json's `Map` sorts them; catt reads the first).
@@ -315,5 +336,44 @@ mod tests {
             read(&p, None).unwrap_err().to_string(),
             "This save file was made by the youtube app, which batt does not use"
         );
+    }
+
+    #[test]
+    fn written_as_ascii_and_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.json");
+        write(&p, "テレビ", json!({ "title": "字幕 🎬" }), false).unwrap();
+        let raw = std::fs::read_to_string(&p).unwrap();
+        assert!(raw.is_ascii(), "{raw}");
+        assert!(
+            raw.contains(r"\u30c6\u30ec\u30d3") && raw.contains(r"\ud83c\udfac"),
+            "{raw}"
+        );
+        assert_eq!(
+            read(&p, Some("テレビ")).unwrap(),
+            json!({ "title": "字幕 🎬" })
+        );
+        // no temp file left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            write(&link, "b", json!(2), false).unwrap();
+            assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(read(&p, Some("b")).unwrap(), json!(2));
+        }
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.json");
+        std::fs::write(&p, "{\"a\": ").unwrap();
+        assert!(matches!(
+            write(&p, "dev", json!({}), false),
+            Err(StateError::Invalid)
+        ));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"a\": ");
     }
 }

@@ -98,14 +98,6 @@ fn parse(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn sent(d: &FakeDmr, ns: &str, kind: &str) -> Vec<Value> {
-    d.take()
-        .into_iter()
-        .filter(|(n, v)| n == ns && v["type"] == kind)
-        .map(|(_, v)| v)
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac1_save_to_the_config_folder_and_to_a_path() {
     let d = dmr(running(), Some(item("http://h/a.mp4", "BUFFERED"))).await;
@@ -117,6 +109,18 @@ async fn ac1_save_to_the_config_folder_and_to_a_path() {
     assert_eq!(
         file,
         json!({ NAME: { "controller": "default", "data": saved() } })
+    );
+
+    // again, onto a state.json with another device: its entry stays, ours is replaced, no question
+    let other = json!({ "controller": "default", "data": { "title": "Other" } });
+    let before = json!({ "Den TV": other, NAME: { "controller": "default", "data": {} } });
+    std::fs::write(state_json(home.path()), before.to_string()).unwrap();
+    let r = batt(d.port(), home.path(), &["save"], "").await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert_eq!(r.stdout, format!("{STATUS}Saving...\n"));
+    assert_eq!(
+        parse(&state_json(home.path())),
+        json!({ "Den TV": other, NAME: { "controller": "default", "data": saved() } })
     );
 
     // PATH: the `*` key, and the old contents are gone
@@ -158,11 +162,18 @@ async fn ac2_save_refusals_write_nothing() {
             unsupported,
         ),
         (
+            running(),
+            Some(item("http://h/a.mp4?loaded_from_catt", "BUFFERED")),
+            unsupported,
+        ),
+        (
             other_app,
             Some(item("http://h/a.mp4", "BUFFERED")),
             unsupported,
         ),
     ];
+    // an existing PATH: refused before the overwrite question, left as it was
+    std::fs::write(&path, "keep").unwrap();
     for (apps, media, err) in cases {
         let d = dmr(apps, media).await;
         for args in [&["save"][..], &["save", p]] {
@@ -172,7 +183,7 @@ async fn ac2_save_refusals_write_nothing() {
         }
     }
     assert!(!state_json(home.path()).exists());
-    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
 
     let d = dmr(running(), Some(item("http://h/a.mp4", "BUFFERED"))).await;
     let missing_parent = home.path().join("no/s.json");
@@ -199,7 +210,7 @@ async fn ac3_overwrite_asks_first() {
     let path = home.path().join("s.json");
     let p = path.to_str().unwrap();
     let prompt = "File already exists. Overwrite? [y/N]: ";
-    for no in ["n\n", "", "\n", "x\n"] {
+    for no in ["n\n", "No\n", "", "\n", "x\n"] {
         std::fs::write(&path, "keep").unwrap();
         let r = batt(d.port(), home.path(), &["save", p], no).await;
         assert_eq!((r.code, r.stderr.as_str()), (1, "Aborted!\n"), "{no:?}");
@@ -208,6 +219,11 @@ async fn ac3_overwrite_asks_first() {
         assert!(!r.stdout.contains("Saving..."), "{no:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep", "{no:?}");
     }
+    // click asks again after an answer it does not know
+    let r = batt(d.port(), home.path(), &["save", p], "x\ny\n").await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    let again = format!("{STATUS}{prompt}Error: invalid input\n{prompt}Saving...\n");
+    assert_eq!(r.stdout, again);
     let r = batt(d.port(), home.path(), &["save", p], "Y\n").await;
     assert_eq!((r.code, r.stderr.as_str()), (0, ""));
     assert_eq!(r.stdout, format!("{STATUS}{prompt}Saving...\n"));
@@ -258,6 +274,19 @@ async fn ac4_restore_from_a_path() {
     assert_restored(&d, "http://h/a.mp4", 125.0, "Big");
     // volume is not restored
     assert_eq!(d.state().volume_level, 0.5);
+
+    // a LOAD the device refuses starts no session
+    d.state().apps.clear();
+    d.state().load_fails = Some(104);
+    let r = batt(
+        d.port(),
+        home.path(),
+        &["restore", path.to_str().unwrap()],
+        "",
+    )
+    .await;
+    let err = "Error: Waiting for the media session to become active timed out after 30 seconds.\n";
+    assert_eq!((r.code, r.stderr.as_str()), (1, err));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -289,6 +318,8 @@ async fn ac5_restore_errors() {
         "{}",
         r#"{"*": {"controller": "default"}}"#,
         r#"{"*": {"controller": "default", "data": {}, "extra": 1}}"#,
+        // nothing to load
+        r#"{"*": {"controller": "default", "data": {}}}"#,
     ] {
         std::fs::write(&path, bad).unwrap();
         let r = run(vec!["restore".into(), p.clone()]).await;
@@ -298,8 +329,8 @@ async fn ac5_restore_errors() {
     }
     // device errors come first: no device at that port, the same invalid file
     let r = batt(1, home.path(), &["restore", &p], "").await;
-    assert_eq!(r.code, 1);
-    assert_ne!(r.stderr, invalid);
+    let err = "Error: No device found at 127.0.0.1.\n";
+    assert_eq!((r.code, r.stderr.as_str()), (1, err));
 
     std::fs::write(
         &path,
@@ -319,16 +350,23 @@ async fn ac5_restore_errors() {
     assert_eq!((r.code, r.stderr.as_str()), (1, err));
 
     // a folder PATH
+    d.take();
     let r = run(vec!["restore".into(), home.path().to_str().unwrap().into()]).await;
     let err = "Error: The specified path is invalid.\n";
     assert_eq!((r.code, r.stderr.as_str()), (1, err));
+    assert!(d.take().is_empty());
 
     // a PATH that does not exist: a usage error, exit 2
     let r = run(vec!["restore".into(), "/no/such/s.json".into()]).await;
     assert_eq!(r.code, 2, "{}", r.stderr);
     assert!(r.stderr.starts_with("error:"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("Path '/no/such/s.json' does not exist"),
+        "{}",
+        r.stderr
+    );
     assert!(r.stderr.contains("Usage: batt restore"), "{}", r.stderr);
-    assert!(sent(&d, NS_MEDIA, "LOAD").is_empty());
+    assert!(d.take().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

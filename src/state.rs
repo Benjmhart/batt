@@ -77,7 +77,18 @@ pub fn write(path: &Path, key: &str, data: Value, replace: bool) -> Result<(), S
         .iter()
         .map(|(k, v)| format!("{}: {v}", Value::from(k.as_str())))
         .collect();
-    std::fs::write(path, format!("{{{}}}", body.join(", ")))?;
+    let text = format!("{{{}}}", body.join(", "));
+    if replace {
+        // catt truncates PATH in place (a symlink stays one)
+        std::fs::write(path, text)?;
+        return Ok(());
+    }
+    // state.json holds every device's save: a failed write must not lose them
+    // ponytail: no lock, two concurrent saves can still drop one entry (catt has the same race)
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -286,6 +297,19 @@ mod tests {
             std::fs::write(&p, bad).unwrap();
             assert!(matches!(read(&p, None), Err(StateError::Invalid)), "{bad}");
         }
+        // the chosen entry is checked as well as the first, and only those two
+        std::fs::write(
+            &p,
+            r#"{"a": {"controller": "default", "data": 1}, "b": {"data": 2}}"#,
+        )
+        .unwrap();
+        assert!(matches!(read(&p, Some("b")), Err(StateError::Invalid)));
+        std::fs::write(
+            &p,
+            r#"{"a": {"data": 1}, "b": {"controller": "default", "data": 2}}"#,
+        )
+        .unwrap();
+        assert!(matches!(read(&p, Some("b")), Err(StateError::Invalid)));
         std::fs::write(&p, r#"{"*": {"controller": "youtube", "data": {}}}"#).unwrap();
         assert_eq!(
             read(&p, None).unwrap_err().to_string(),

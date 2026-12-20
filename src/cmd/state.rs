@@ -131,21 +131,25 @@ fn save(global: &Global, path: Option<&Path>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// click's `confirm(..., abort=True)`: `y` or `yes` (any case) goes on; anything else, an empty
-/// line or no input aborts.
+/// click's `confirm(..., abort=True)`: `y` or `yes` (any case) goes on; `n`, `no`, an empty line
+/// or no input aborts; anything else prints `Error: invalid input` and asks again.
 fn confirm() -> Result<(), Failure> {
     let mut out = std::io::stdout();
-    write!(out, "File already exists. Overwrite? [y/N]: ")?;
-    out.flush()?;
-    let mut line = String::new();
-    let read = std::io::stdin().lock().read_line(&mut line)?;
-    if read == 0 {
-        // click prints the newline the user never typed
-        writeln!(out)?;
-    }
-    match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Ok(()),
-        _ => Err(Failure::Aborted),
+    let mut input = std::io::stdin().lock();
+    loop {
+        write!(out, "File already exists. Overwrite? [y/N]: ")?;
+        out.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            // click prints the newline the user never typed
+            writeln!(out)?;
+            return Err(Failure::Aborted);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(()),
+            "" | "n" | "no" => return Err(Failure::Aborted),
+            _ => writeln!(out, "Error: invalid input")?,
+        }
     }
 }
 
@@ -174,10 +178,12 @@ fn restore(global: &Global, path: Option<&Path>) -> Result<(), Failure> {
     let c = rt.block_on(Controller::connect(&device))?;
     let key = path.is_none().then_some(device.friendly_name.as_str());
     let data = state::read(&file, key)?;
+    // catt fails on a missing `content_id` (a KeyError); batt never sends a LOAD without one
+    let content_id = text(&data, "content_id").ok_or(StateError::Invalid)?;
     say(&saved_status(&data))?;
     say("Restoring...")?;
     let req = LoadRequest {
-        content_id: text(&data, "content_id").unwrap_or_default(),
+        content_id,
         // catt's default content type; no subtitles (catt/controllers.py:598, :621-627)
         content_type: "video/mp4".into(),
         title: text(&data, "title").unwrap_or_default(),
@@ -187,9 +193,12 @@ fn restore(global: &Global, path: Option<&Path>) -> Result<(), Failure> {
     };
     rt.block_on(async {
         let app = c.client().launch(DEFAULT_MEDIA_RECEIVER).await?;
-        match c.client().load(&app, &req).await? {
-            Some(_) => Ok(()),
-            None => Err(Failure::NoSession),
+        // a refused LOAD (`LOAD_FAILED`, `INVALID_REQUEST`) starts no session: catt waits out its
+        // 30 s for one and says so
+        match c.client().load(&app, &req).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) | Err(CastError::Protocol(_)) => Err(Failure::NoSession),
+            Err(e) => Err(e.into()),
         }
     })
 }
@@ -274,6 +283,13 @@ mod tests {
             saved_status(&data),
             "Title: T\nSeason: 2\nTime: 00:00:30 / 00:02:00 (25%)\nRemaining time: 00:01:30\n\
              State: PAUSED\nVolume: 29\nVolume muted: True"
+        );
+        // no `player_state`: an image, no State line
+        let image = saved_status(&json!({ "volume_level": "28", "title": "I" }));
+        assert!(!image.contains("State:"), "{image}");
+        assert!(
+            image.ends_with("Volume: 28\nVolume muted: False"),
+            "{image}"
         );
     }
 

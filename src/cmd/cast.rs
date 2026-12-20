@@ -170,7 +170,7 @@ fn ytdl_options(args: &CastArgs) -> Result<(Option<String>, Vec<String>), ytdlp:
 }
 
 /// `-` as catt reads it: stdin trimmed, unless stdin is a terminal (`catt/cli.py:90-95`).
-fn from_stdin(mut stdin: impl Read, terminal: bool) -> Result<String, UserError> {
+pub(crate) fn from_stdin(mut stdin: impl Read, terminal: bool) -> Result<String, UserError> {
     if terminal {
         return Err(UserError("No input received from stdin".into()));
     }
@@ -203,11 +203,7 @@ fn plan(
     };
     if text.contains("://") {
         let base = url_basename(&text);
-        let direct = serve::known_mime(base).filter(|m| {
-            ["video/", "audio/", "image/"]
-                .iter()
-                .any(|k| m.starts_with(k))
-        });
+        let direct = direct_type(&text);
         return Ok(Plan {
             title: title(Path::new(base)),
             shown: text,
@@ -232,9 +228,19 @@ fn plan(
     })
 }
 
+/// A direct media URL's content type: its path's extension is a known video, audio or image
+/// type; `None` is a site URL, for yt-dlp (shared with `cmd/queue.rs`, 17.10).
+pub(crate) fn direct_type(url: &str) -> Option<&'static str> {
+    serve::known_mime(url_basename(url)).filter(|m| {
+        ["video/", "audio/", "image/"]
+            .iter()
+            .any(|k| m.starts_with(k))
+    })
+}
+
 /// The last segment of the URL's path, without query or fragment (yt-dlp's
 /// `url_basename`): `http://h/dir/clip.mkv?x=1` is `clip.mkv`.
-fn url_basename(url: &str) -> &str {
+pub(crate) fn url_basename(url: &str) -> &str {
     let after_scheme = url.split_once("://").map_or(url, |(_, r)| r);
     // the authority ends at the first `/`, `?` or `#`; only a `/` starts a path
     let path = match after_scheme.find(['/', '?', '#']) {

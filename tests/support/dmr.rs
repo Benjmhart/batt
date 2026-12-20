@@ -48,6 +48,13 @@ pub struct DmrState {
     pub app_end: AppEnd,
     /// What `fetch_on_load` got, in order: `None` for a refused connection.
     pub fetched: Vec<Option<(u16, Vec<u8>)>>,
+    /// `QUEUE_ITEM_IDS.itemIds` (17.10); `None` leaves the key out.
+    pub queue_ids: Option<Vec<i64>>,
+    /// The queue items `QUEUE_GET_ITEMS` picks from by `itemId` (17.10).
+    pub queue_items: Vec<Value>,
+    /// Every `QUEUE_*` request gets a reply of this type (`INVALID_REQUEST`, `ERROR`) with this
+    /// `reason` (17.10).
+    pub queue_rejects: Option<(String, String)>,
 }
 
 /// How the app goes away after `close_after_load`.
@@ -157,6 +164,18 @@ async fn serve(mut conn: FakeConn, state: Arc<Mutex<DmrState>>, received: Receiv
                 on_load(&mut conn, &m.destination_id, &v, &state).await;
                 continue;
             }
+            (NS_MEDIA, kind) if kind.starts_with("QUEUE_") => {
+                let s = state.lock().unwrap();
+                if s.media_silent
+                    || !s
+                        .apps
+                        .iter()
+                        .any(|a| a["transportId"] == m.destination_id.as_str())
+                {
+                    continue;
+                }
+                queue_reply(id, kind, &v, &s)
+            }
             (NS_MEDIA, _) => {
                 let s = state.lock().unwrap();
                 // only a running app answers, on its own transport (else no reply at all)
@@ -192,6 +211,31 @@ fn receiver_status(id: &Value, s: &DmrState) -> Value {
         status["isStandBy"] = b.into();
     }
     json!({ "type": "RECEIVER_STATUS", "requestId": id, "status": status })
+}
+
+/// The reply to a `QUEUE_*` request (17.10): the scripted rejection, else `QUEUE_ITEM_IDS`,
+/// `QUEUE_ITEMS` (the scripted items with a requested `itemId`) or the `MEDIA_STATUS`.
+fn queue_reply(id: &Value, kind: &str, v: &Value, s: &DmrState) -> Value {
+    if let Some((reply, reason)) = &s.queue_rejects {
+        return json!({ "type": reply, "requestId": id, "reason": reason });
+    }
+    match kind {
+        "QUEUE_GET_ITEM_IDS" => match &s.queue_ids {
+            Some(ids) => json!({ "type": "QUEUE_ITEM_IDS", "requestId": id, "itemIds": ids }),
+            None => json!({ "type": "QUEUE_ITEM_IDS", "requestId": id }),
+        },
+        "QUEUE_GET_ITEMS" => {
+            let wanted = v["itemIds"].as_array().cloned().unwrap_or_default();
+            let items: Vec<&Value> = (s.queue_items.iter())
+                .filter(|i| wanted.contains(&i["itemId"]))
+                .collect();
+            json!({ "type": "QUEUE_ITEMS", "requestId": id, "items": items })
+        }
+        _ => {
+            let media: Vec<Value> = s.media.iter().cloned().collect();
+            json!({ "type": "MEDIA_STATUS", "requestId": id, "status": media })
+        }
+    }
 }
 
 /// One running app.

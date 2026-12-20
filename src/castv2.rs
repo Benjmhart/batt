@@ -1136,3 +1136,85 @@ async fn write_loop(
         }
     }
 }
+
+/// The most item ids [`CastClient::queue_item_ids`] returns (17.10).
+pub const MAX_QUEUE_IDS: usize = 10_000;
+
+/// The media queue (17.10). A device `INVALID_REQUEST` or `ERROR` reply is
+/// `CastError::Protocol("<TYPE> reply: <reason>")`.
+impl CastClient {
+    /// Inserts `items` (Cast `QueueItem` objects: `media`, `autoplay`, `customData`, ...) into
+    /// media session `media_session_id`'s queue before item `insert_before`, at the end when
+    /// `None` (`QUEUE_INSERT`).
+    pub async fn queue_insert(
+        &self,
+        app: &AppSession,
+        media_session_id: i64,
+        items: &[Value],
+        insert_before: Option<i64>,
+    ) -> Result<Option<MediaStatus>, CastError> {
+        let mut body =
+            json!({ "type": "QUEUE_INSERT", "mediaSessionId": media_session_id, "items": items });
+        if let (Value::Object(b), Some(id)) = (&mut body, insert_before) {
+            b.insert("insertBefore".to_owned(), id.into());
+        }
+        self.media(app, body).await
+    }
+
+    /// Removes the items `item_ids` from media session `media_session_id`'s queue
+    /// (`QUEUE_REMOVE`).
+    pub async fn queue_remove(
+        &self,
+        app: &AppSession,
+        media_session_id: i64,
+        item_ids: &[i64],
+    ) -> Result<Option<MediaStatus>, CastError> {
+        let body = json!({ "type": "QUEUE_REMOVE", "mediaSessionId": media_session_id,
+            "itemIds": item_ids });
+        self.media(app, body).await
+    }
+
+    /// The queue's item ids in order (`QUEUE_GET_ITEM_IDS`, answered by `QUEUE_ITEM_IDS`): empty
+    /// when the reply has none, the first [`MAX_QUEUE_IDS`] of a longer list.
+    pub async fn queue_item_ids(
+        &self,
+        app: &AppSession,
+        media_session_id: i64,
+    ) -> Result<Vec<i64>, CastError> {
+        let body = json!({ "type": "QUEUE_GET_ITEM_IDS", "mediaSessionId": media_session_id });
+        let v = self.media_reply(app, body, "QUEUE_ITEM_IDS").await?;
+        let ids = v["itemIds"].as_array().into_iter().flatten();
+        Ok(ids.filter_map(Value::as_i64).take(MAX_QUEUE_IDS).collect())
+    }
+
+    /// The queue items `item_ids` as sent (`QUEUE_GET_ITEMS`, answered by `QUEUE_ITEMS`); each
+    /// has its `itemId`, `media` and any `customData`.
+    pub async fn queue_items(
+        &self,
+        app: &AppSession,
+        media_session_id: i64,
+        item_ids: &[i64],
+    ) -> Result<Vec<Value>, CastError> {
+        let body = json!({ "type": "QUEUE_GET_ITEMS", "mediaSessionId": media_session_id,
+            "itemIds": item_ids });
+        let v = self.media_reply(app, body, "QUEUE_ITEMS").await?;
+        Ok(v["items"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// Sends `body` on the app's media namespace; the reply, which must be of type `kind`.
+    async fn media_reply(
+        &self,
+        app: &AppSession,
+        body: Value,
+        kind: &str,
+    ) -> Result<Value, CastError> {
+        let t = &app.transport_id;
+        let v = bounded(self.timeout, async {
+            self.join(t).await?;
+            self.exchange(t, NS_MEDIA, body).await
+        })
+        .await?;
+        expect(&v, kind)?;
+        Ok(v)
+    }
+}

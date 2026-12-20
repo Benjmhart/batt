@@ -328,7 +328,7 @@ async fn ac2_remote_subrip_is_converted() {
 async fn ac3_remote_vtt_is_passed_through() {
     let base = remote(200, "text/vtt", Some(VTT.into())).await;
     let dmr = dmr("PLAYING", &[], false).await;
-    let sub = format!("{base}/subs.txt");
+    let sub = format!("{base}/subs.txt?token=1#t");
     let r = batt(
         dmr.port(),
         &["cast", "http://media.invalid/a.mp4", "-s", &sub],
@@ -463,7 +463,8 @@ async fn ac4_auto_find_and_options() {
     assert_eq!(fetched(&dmr, 2).await[1], Some((200, VTT_OF_SRT.into())));
 
     dmr.state().fetched.clear();
-    let r = batt(dmr.port(), &["cast", &film, "-s", &other]).await;
+    // -s wins over --no-subs too (catt: `if not subtitles and not no_subs`)
+    let r = batt(dmr.port(), &["cast", &film, "-s", &other, "--no-subs"]).await;
     assert_eq!(r.code, 0);
     track(&the_load(&dmr));
     assert_eq!(fetched(&dmr, 2).await[1], Some((200, VTT.into())));
@@ -547,6 +548,7 @@ fn with_tracks(state: &str) -> Value {
         { "trackId": 5, "type": "AUDIO", "name": "Main" },
         { "trackId": 7, "type": "TEXT" },
         { "type": "TEXT", "name": "no id" },
+        { "trackId": 9, "name": "no type" },
     ]);
     m
 }
@@ -622,6 +624,12 @@ async fn ac6_inactive_and_idle() {
         },
         DmrState {
             apps: vec![app(DMR_APP, "s-1", "t-1", &[NS_MEDIA])],
+            ..DmrState::default()
+        },
+        // an app without the media namespace
+        DmrState {
+            apps: vec![app(DMR_APP, "s-1", "t-1", &[])],
+            media: Some(with_tracks("PLAYING")),
             ..DmrState::default()
         },
     ];

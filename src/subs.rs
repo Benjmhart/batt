@@ -73,8 +73,8 @@ fn has_subs_extension(path: &Path) -> bool {
     EXTENSIONS.contains(&extension(path).as_str())
 }
 
-/// The subtitles next to a local video: in its directory, sorted by name, the first entry that is
-/// not a directory, whose lower-cased stem starts with the video's lower-cased stem and whose
+/// The subtitles next to a local video: in its directory, sorted by name, the first file (not a
+/// directory, FIFO or dangling link: reading one would block or fail), whose lower-cased stem starts with the video's lower-cased stem and whose
 /// extension is `.srt`, `.vtt` or `.ttml` (any case). `None` when there is none or the directory
 /// cannot be read.
 pub fn find(video: &Path) -> Option<PathBuf> {
@@ -94,7 +94,7 @@ pub fn find(video: &Path) -> Option<PathBuf> {
     names.sort();
     names
         .into_iter()
-        .find(|p| !p.is_dir() && stem(p).starts_with(&want) && has_subs_extension(p))
+        .find(|p| p.is_file() && stem(p).starts_with(&want) && has_subs_extension(p))
 }
 
 /// Reads and converts `source`: a local file always becomes `Local`; a remote one is fetched once

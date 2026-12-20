@@ -2,7 +2,7 @@
 # yt-dlp stand-in for tests/ytdlp.rs (17.9). Run N (counted in $STUB_LOG.count) appends a
 # "== run N" line and then its argv, one element per line, to $STUB_LOG; sleeps $STUB_SLEEP
 # seconds when set; prints the file $STUB_JSON_N (else $STUB_JSON); writes $STUB_ERR_N (else
-# $STUB_ERR) to stderr; exits $STUB_EXIT_N (else $STUB_EXIT, else 0).
+# $STUB_ERR) to stderr, then the file $STUB_ERR_FILE when set; exits $STUB_EXIT_N (else $STUB_EXIT, else 0).
 n=$(($(cat "$STUB_LOG.count" 2>/dev/null || echo 0) + 1))
 echo "$n" >"$STUB_LOG.count"
 echo "== run $n" >>"$STUB_LOG"
@@ -13,4 +13,5 @@ eval "code=\${STUB_EXIT_$n:-\${STUB_EXIT:-0}}"
 if [ -n "$STUB_SLEEP" ]; then sleep "$STUB_SLEEP"; fi
 if [ -n "$json" ]; then cat "$json"; fi
 if [ -n "$err" ]; then printf '%s\n' "$err" >&2; fi
+if [ -n "$STUB_ERR_FILE" ]; then cat "$STUB_ERR_FILE" >&2; fi
 exit "$code"

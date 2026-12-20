@@ -304,7 +304,7 @@ async fn run(args: &[String], deadline: Duration) -> Result<Output, YtdlpError> 
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => YtdlpError::NotFound,
-        _ => e.into(),
+        _ => std::io::Error::new(e.kind(), format!("yt-dlp could not be started: {e}")).into(),
     })?;
     let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(std::io::Error::other("yt-dlp pipes missing").into());

@@ -558,6 +558,35 @@ async fn ac6_output_over_the_cap() {
     );
 }
 
+// AC6: stderr past its 1 MiB cap is drained, so the run ends with its own error, not the deadline
+#[tokio::test]
+async fn ac6_stderr_past_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let noise = dir.path().join("noise.txt");
+    std::fs::write(&noise, vec![b'x'; 3 << 20]).unwrap();
+    let env = [
+        ("STUB_EXIT", "1"),
+        ("STUB_ERR_FILE", noise.to_str().unwrap()),
+        ("BATT_TEST_YTDLP_MS", "20000"),
+    ];
+    fails_untouched(&[URL], &env, None, "Remote resource not found").await;
+}
+
+// AC5/AC6: an unavailable (null) first entry is an extractor failure, with no second run
+#[tokio::test]
+async fn ac5_null_first_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let json = dir.path().join("null_first.json");
+    std::fs::write(
+        &json,
+        r#"{"entries": [null, {"url": "https://site.invalid/e1"}]}"#,
+    )
+    .unwrap();
+    let env = [("STUB_JSON", json.to_str().unwrap())];
+    let r = fails_untouched(&[URL], &env, None, "yt-dlp extractor failed").await;
+    assert_eq!(r.runs.len(), 1);
+}
+
 // AC7: the JSON's WebVTT languages become tracks, numbered among all languages, none active
 #[tokio::test]
 async fn ac7_subtitle_tracks() {

@@ -125,22 +125,6 @@ async fn ac1_direct_url() {
     assert_eq!(m["metadata"]["title"], "clip");
 }
 
-// AC1: no media extension is the site branch, before any device is asked
-#[tokio::test]
-async fn ac1_site_url_is_not_built_yet() {
-    let dmr = dmr("PLAYING", &[], false).await;
-    let r = cast(dmr.port(), &["https://host/watch?v=1"], None).await;
-    assert_eq!(
-        (r.code, r.stdout.as_str(), r.stderr.as_str()),
-        (
-            1,
-            "",
-            "Error: Site URLs need yt-dlp support, which is not built yet.\n"
-        )
-    );
-    assert!(dmr.take().is_empty());
-}
-
 // AC1 (unit): guess_mime, one row per class, catt's video/mp4 default
 #[test]
 fn ac1_guess_mime() {

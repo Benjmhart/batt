@@ -1,0 +1,6 @@
+{"id": "s1", "title": "Subbed", "url": "https://cdn.invalid/s1.mp4", "duration": 10, "subtitles": {
+  "en": [{"ext": "vtt", "url": "https://cdn.invalid/en.vtt", "name": "English"}],
+  "fr": [{"ext": "srt", "url": "https://cdn.invalid/fr.srt", "name": "French"}],
+  "de": [{"ext": "json3", "url": "https://cdn.invalid/de.json3", "name": "German"}, {"ext": "vtt", "url": "https://cdn.invalid/de.vtt", "name": "German"}],
+  "ja": [{"ext": "ttml", "url": "https://cdn.invalid/ja.ttml", "name": "Japanese"}]
+}}

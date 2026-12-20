@@ -2,7 +2,7 @@
 # ponytail: provisional package name; crates.io `batt` is taken (unrelated crate). The owner picks the
 # final name before any publish. The binary and the library stay `batt`.
 name = "batt-cast"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # castiron depends on this library and pins MSRV 1.85: keep this at or below castiron's.
 rust-version = "1.85"

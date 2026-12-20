@@ -36,25 +36,38 @@ const LAUNCH_POLL: Duration = Duration::from_millis(500);
 /// The longest timeout or ping interval used: `Instant` arithmetic overflows past it.
 const MAX_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
 
+/// The sender's source id on every message batt sends.
 pub const SENDER: &str = "sender-0";
+/// The device's platform receiver: the destination of receiver-namespace requests.
 pub const RECEIVER: &str = "receiver-0";
+/// The virtual-connection namespace (`CONNECT`, `CLOSE`).
 pub const NS_CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
+/// The heartbeat namespace (`PING`, `PONG`).
 pub const NS_HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
+/// The receiver namespace: status, `LAUNCH`, `STOP`, volume.
 pub const NS_RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
+/// The media namespace: `LOAD`, `PAUSE`, `PLAY`, `SEEK`, `STOP`, `MEDIA_STATUS`.
 pub const NS_MEDIA: &str = "urn:x-cast:com.google.cast.media";
 
+/// Why a Cast call failed. After `Gone` (or a `Protocol` error that closed the connection)
+/// every later call on the client fails too: connect again.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CastError {
+    /// The TCP connection failed or timed out, or the address is malformed.
     #[error("cannot connect to the Cast device: {0}")]
     Connect(String),
+    /// The TLS handshake failed or timed out.
     #[error("TLS with the Cast device failed: {0}")]
     Tls(String),
     /// A bad frame (closes the connection), or an unexpected or error reply such as
     /// `LOAD_FAILED` (does not).
     #[error("Cast protocol error: {0}")]
     Protocol(String),
+    /// No reply within the call's deadline (the client's timeout, or the caller's own). The
+    /// connection stays usable.
     #[error("the Cast device did not answer in time")]
     Timeout,
+    /// The device refused a `LAUNCH` (its reason, e.g. `NOT_FOUND`).
     #[error("the Cast app failed to launch: {0}")]
     Launch(String),
     /// The connection is closed: unanswered pings, the device hung up, or the client dropped.
@@ -65,9 +78,13 @@ pub enum CastError {
 /// One `CastMessage`. `payload` is `None` for a binary (or absent) payload.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CastMessage {
+    /// Who sent it (`sender-0`, `receiver-0` or an app's transport id).
     pub source_id: String,
+    /// Who it is for.
     pub destination_id: String,
+    /// Its namespace, e.g. `urn:x-cast:com.google.cast.media`.
     pub namespace: String,
+    /// The JSON text.
     pub payload: Option<String>,
 }
 
@@ -190,6 +207,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<CastMessage, 
     decode(&body)
 }
 
+/// Writes one frame: a 4-byte big-endian length, then the body. A body over `MAX_FRAME` is
+/// refused; a failed write is `Gone`.
 pub async fn write_frame<W: AsyncWrite + Unpin>(
     w: &mut W,
     m: &CastMessage,
@@ -207,42 +226,65 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 /// A running app (`RECEIVER_STATUS.status.applications[]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSession {
+    /// The app ID, e.g. `CC1AD845` for the Default Media Receiver.
     pub app_id: String,
+    /// The session, for the receiver's `STOP` and the media `LOAD`.
     pub session_id: String,
+    /// Where the app's own messages (media, custom namespaces) go.
     pub transport_id: String,
 }
 
 /// One WebVTT text track of a `LOAD`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextTrack {
+    /// The `trackId`, listed in `LoadRequest::active_track_ids` to show it.
     pub id: u32,
+    /// Where the device fetches the WebVTT file.
     pub url: String,
+    /// The track's name as the receiver shows it.
     pub name: String,
+    /// Its language tag, e.g. `en`.
     pub language: String,
 }
 
+/// What `CastClient::load` sends (a buffered stream; `tracks` are WebVTT subtitles). The
+/// encoded message must fit `MAX_FRAME`: a larger one is refused with `Protocol` and the
+/// connection stays open.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadRequest {
+    /// The media URL the device fetches.
     pub content_id: String,
+    /// Its MIME type, e.g. `video/mp4` or `application/x-mpegURL`.
     pub content_type: String,
+    /// The title the receiver shows (`metadata.title`).
     pub title: String,
+    /// Where playback starts, in seconds (must be finite).
     pub current_time: f64,
+    /// Start playing once loaded.
     pub autoplay: bool,
     /// e.g. `fmp4` or `ts`; omitted when `None`.
     pub hls_segment_format: Option<String>,
+    /// e.g. `fmp4` or `mpeg2_ts`; omitted when `None`.
     pub hls_video_segment_format: Option<String>,
+    /// The text tracks offered (`media.tracks`); none when empty.
     pub tracks: Vec<TextTrack>,
+    /// The track ids shown from the start (`activeTrackIds`); omitted when empty.
     pub active_track_ids: Vec<u32>,
 }
 
 /// The first entry of a `MEDIA_STATUS`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaStatus {
+    /// The id every later media command carries.
     pub media_session_id: i64,
     /// `IDLE`, `PLAYING`, `PAUSED` or `BUFFERING`.
     pub player_state: String,
+    /// The position in seconds (0 when absent).
     pub current_time: f64,
+    /// The media's length in seconds, when the device knows it.
     pub duration: Option<f64>,
+    /// Why it is `IDLE`: `FINISHED`, `CANCELLED`, `INTERRUPTED` or `ERROR`. An `IDLE`
+    /// without one is a session not started yet, not an end.
     pub idle_reason: Option<String>,
     /// `media.tracks` (17.8); entries without a `trackId` or `type` are left out.
     pub tracks: Vec<MediaTrack>,
@@ -251,17 +293,22 @@ pub struct MediaStatus {
 /// One entry of a media status's `media.tracks` (17.8).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaTrack {
+    /// Its `trackId`.
     pub track_id: i64,
     /// `TEXT`, `AUDIO` or `VIDEO`.
     pub kind: String,
+    /// Its name, when given.
     pub name: Option<String>,
 }
 
 /// A JSON message from the device on a subscribed namespace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Incoming {
+    /// The namespace it came on.
     pub namespace: String,
+    /// Who sent it (`receiver-0` or an app's transport id).
     pub source_id: String,
+    /// The parsed payload.
     pub json: Value,
 }
 
@@ -644,6 +691,7 @@ impl CastClient {
         Ok(apps(&v))
     }
 
+    /// The running session of `app_id`, if any (`GET_STATUS`, no `LAUNCH`).
     pub async fn running(&self, app_id: &str) -> Result<Option<AppSession>, CastError> {
         Ok(self
             .status()
@@ -770,10 +818,12 @@ impl CastClient {
         self.media(app, body).await
     }
 
+    /// The app's media status (the media `GET_STATUS`); `None` when nothing is loaded.
     pub async fn media_status(&self, app: &AppSession) -> Result<Option<MediaStatus>, CastError> {
         self.media(app, json!({ "type": "GET_STATUS" })).await
     }
 
+    /// Pauses media session `media_session_id` (`PAUSE`).
     pub async fn pause(
         &self,
         app: &AppSession,
@@ -783,6 +833,7 @@ impl CastClient {
         self.media(app, body).await
     }
 
+    /// Resumes media session `media_session_id` (`PLAY`).
     pub async fn play(
         &self,
         app: &AppSession,
@@ -792,6 +843,7 @@ impl CastClient {
         self.media(app, body).await
     }
 
+    /// Seeks media session `media_session_id` to `seconds` (`SEEK`; must be finite).
     pub async fn seek(
         &self,
         app: &AppSession,
@@ -843,6 +895,9 @@ impl CastClient {
     /// Incoming JSON messages on `namespaces` that answer no waiting request (a reply that
     /// comes after its request timed out or was dropped arrives here too). The stream ends when
     /// the connection closes; a subscriber that falls `QUEUE` messages behind loses messages.
+    /// It does not connect to an app's transport: a device pushes an app's messages only after
+    /// a call on that app (`load`, `media_status`, `send`) has connected to it, and stops
+    /// when the app closes that connection, until another call reconnects.
     pub fn subscribe(&self, namespaces: &[&str]) -> mpsc::Receiver<Incoming> {
         let (tx, rx) = mpsc::channel(QUEUE);
         // under the subs lock: a `close` either sees this subscriber or happened before it
@@ -912,9 +967,13 @@ fn media_status(v: &Value) -> Option<MediaStatus> {
 /// A running app as `RECEIVER_STATUS` describes it (17.5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppInfo {
+    /// Its session and transport.
     pub session: AppSession,
+    /// The name it shows, e.g. `Default Media Receiver`.
     pub display_name: Option<String>,
+    /// What it says it is doing.
     pub status_text: Option<String>,
+    /// Its icon.
     pub icon_url: Option<String>,
     /// The namespaces the app speaks, e.g. `urn:x-cast:com.google.cast.media`.
     pub namespaces: Vec<String>,
@@ -923,10 +982,15 @@ pub struct AppInfo {
 /// A whole `RECEIVER_STATUS` (17.5): the running apps, first one first, and the volume.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceiverStatus {
+    /// The running apps, the first one first.
     pub apps: Vec<AppInfo>,
+    /// The volume, 0 to 1 (1.0 when the device leaves it out).
     pub volume_level: f64,
+    /// Whether it is muted.
     pub volume_muted: bool,
+    /// Whether the TV's input is the Cast device, when it says.
     pub is_active_input: Option<bool>,
+    /// Whether the TV is on standby, when it says.
     pub is_stand_by: Option<bool>,
 }
 

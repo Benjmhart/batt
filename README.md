@@ -31,6 +31,36 @@ batt -d 192.168.1.20 volume 40
 batt -d "Living Room" set_default
 ```
 
+## Library
+
+The package is `batt-cast` (provisional: `batt` is taken on crates.io; not published), the library
+crate is `batt`, version 0.1.0, MSRV 1.85. Its API is `batt::castv2`: connect to a Cast device (TLS,
+port 8009), launch or join an app by ID, load media with WebVTT text tracks, pause, play, seek, stop,
+read the media status, receive the statuses the device pushes, and talk to any app on its own JSON
+namespaces. The crate root adds `batt::launch_within` (a launch under the caller's own deadline,
+which can only shorten the client's timeout) and `batt::DEFAULT_MEDIA_RECEIVER`. Every request to
+the device is bounded by a timeout and safe to drop; errors are `castv2::CastError`. The other
+modules serve the `batt` binary and may change without notice.
+`examples/castiron_shape.rs` shows castiron's player backend over it.
+
+```rust
+use batt::castv2::{CastClient, LoadRequest};
+use std::time::Duration;
+
+let client = CastClient::connect("192.168.1.68", Duration::from_secs(30)).await?;
+let dmr = batt::launch_within(&client, batt::DEFAULT_MEDIA_RECEIVER, Duration::from_secs(10)).await?;
+let req = LoadRequest {
+    content_id: "http://192.168.1.10:8010/movie.mp4".into(),
+    content_type: "video/mp4".into(),
+    title: "A movie".into(),
+    autoplay: true,
+    ..LoadRequest::default()
+};
+if let Some(status) = client.load(&dmr, &req).await? {
+    client.pause(&dmr, status.media_session_id).await?;
+}
+```
+
 ## Development
 
 `mise run ci` is the whole gate (fmt, clippy, tests, an MSRV 1.85 check). One branch, `main`.

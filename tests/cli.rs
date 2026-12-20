@@ -25,12 +25,6 @@ const PARSES: &[&[&str]] = &[
     &["save", "s.json"],
     &["restore"],
     &["restore", "s.json"],
-    &["subs"],
-    &["subs", "2"],
-    &["subs", "-n"],
-    &["subs", "--off"],
-    &["subs", "-l"],
-    &["subs", "--list"],
 ];
 
 /// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
@@ -88,6 +82,12 @@ const IMPLEMENTED: &[&[&str]] = &[
         "-v",
         "100",
     ],
+    &["subs"],
+    &["subs", "2"],
+    &["subs", "-n"],
+    &["subs", "--off"],
+    &["subs", "-l"],
+    &["subs", "--list"],
     &["scan"],
     &["scan", "-j"],
     &["scan", "--json-output"],

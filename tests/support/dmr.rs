@@ -35,6 +35,9 @@ pub struct DmrState {
     /// After answering a `LOAD` (17.7): `GET` its `contentId`, then these paths on the same
     /// host, one connection each, as a Cast device fetches media; replies go to `fetched`.
     pub fetch_on_load: Option<Vec<String>>,
+    /// After answering a `LOAD` (and `fetch_on_load`) (17.8): `GET` each of its
+    /// `media.tracks[].trackContentId`, one connection each; replies go to `fetched`.
+    pub fetch_tracks: bool,
     /// After answering a `LOAD` (and fetching) (17.7): these `MEDIA_STATUS.status[0]` entries,
     /// each pushed in order as an unsolicited status (`requestId` 0).
     pub after_load: Vec<Value>,
@@ -214,14 +217,17 @@ pub fn media(state: &str, current_time: f64, duration: Option<f64>, stream: Opti
 /// and would be answered at all (a running app's transport, not `media_silent`).
 fn scripted_load(state: &Mutex<DmrState>, transport: &str) -> bool {
     let s = state.lock().unwrap();
-    let scripted = s.load_fails.is_some() || s.fetch_on_load.is_some() || !s.after_load.is_empty();
+    let scripted = s.load_fails.is_some()
+        || s.fetch_on_load.is_some()
+        || s.fetch_tracks
+        || !s.after_load.is_empty();
     scripted && !s.media_silent && s.apps.iter().any(|a| a["transportId"] == transport)
 }
 
 /// A scripted `LOAD`: the reply, then the fetches, then the pushed statuses.
 async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mutex<DmrState>) {
     let id = &load["requestId"];
-    let (fails, media, fetch, after, close, end) = {
+    let (fails, media, fetch, after, close, end, tracks) = {
         let s = state.lock().unwrap();
         (
             s.load_fails,
@@ -230,6 +236,7 @@ async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mut
             s.after_load.clone(),
             s.close_after_load,
             s.app_end,
+            s.fetch_tracks,
         )
     };
     if let Some(code) = fails {
@@ -253,6 +260,19 @@ async fn on_load(conn: &mut FakeConn, transport: &str, load: &Value, state: &Mut
             let got = got.map(|r| (r.status, r.body));
             state.lock().unwrap().fetched.push(got);
         }
+    }
+    let track_urls = load["media"]["tracks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for t in track_urls.iter().filter(|_| tracks) {
+        let url = t["trackContentId"].as_str().unwrap_or_default();
+        let got = super::http::request("GET", url, "").await;
+        state
+            .lock()
+            .unwrap()
+            .fetched
+            .push(got.map(|r| (r.status, r.body)));
     }
     for s in after {
         let push = json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [s] });

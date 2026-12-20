@@ -270,6 +270,24 @@ async fn ac3_remove_from_a_long_queue() {
     assert_eq!(removes[0]["itemIds"], json!([23]));
 }
 
+// AC3: a site URL matches the stored `batt_source`, never the stream URL in `contentId`
+#[cfg(unix)]
+#[tokio::test]
+async fn ac3_remove_site_url() {
+    let mut by_content = queued(2, None);
+    by_content["media"]["contentId"] = SITE.into();
+    let mut by_stream = queued(3, None);
+    by_stream["media"]["contentId"] = "https://cdn.invalid/v1.mp4".into();
+    let items = vec![queued(1, Some(SITE)), by_content, by_stream];
+    let dmr = dmr(Some(1), Some(vec![1, 2, 3]), items).await;
+    let json = fixture("video.json");
+    let r = batt(dmr.port(), &["remove", SITE], &[("STUB_JSON", &json)]).await;
+    assert_run(&r, 0, "Removing video id \"v1\" from the queue.\n", "");
+    let removes = sent(&dmr, "QUEUE_REMOVE");
+    assert_eq!(removes.len(), 1);
+    assert_eq!(removes[0]["itemIds"], json!([1]));
+}
+
 // AC3: no such item (or no queue at all): the error, nothing removed
 #[tokio::test]
 async fn ac3_not_in_the_queue() {
@@ -301,6 +319,18 @@ async fn ac4_clear() {
     let removes = sent(&full, "QUEUE_REMOVE");
     assert_eq!(removes.len(), 1);
     assert_eq!(removes[0]["itemIds"], json!([4, 5]));
+    // a long queue goes in parts of 1 000 ids, so no request passes the 64 KiB frame limit
+    let ids: Vec<i64> = (1_000_000..1_002_500).collect();
+    let long = dmr(Some(4), Some(ids.clone()), vec![]).await;
+    assert_run(&batt(long.port(), &["clear"], &[]).await, 0, "", "");
+    let parts: Vec<Vec<i64>> = (sent(&long, "QUEUE_REMOVE").iter())
+        .map(|r| serde_json::from_value(r["itemIds"].clone()).unwrap())
+        .collect();
+    assert_eq!(
+        parts.iter().map(Vec::len).collect::<Vec<_>>(),
+        [1000, 1000, 500]
+    );
+    assert_eq!(parts.concat(), ids);
     for ids in [Some(vec![]), None] {
         let dmr = dmr(Some(4), ids, vec![]).await;
         assert_run(&batt(dmr.port(), &["clear"], &[]).await, 0, "", "");

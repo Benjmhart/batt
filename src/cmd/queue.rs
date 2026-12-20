@@ -17,7 +17,7 @@ use std::path::Path;
 struct Target {
     /// The argument (or stdin's URL): the item's `batt_source`.
     url: String,
-    /// yt-dlp's `id`, or the file-name stem of a direct URL.
+    /// yt-dlp's `id` (its title when it has none), or the file-name stem of a direct URL.
     id: String,
     title: String,
     content_id: String,
@@ -172,7 +172,11 @@ async fn resolve(url: String, device: Option<&Device>, verb: &str) -> Result<Tar
     };
     Ok(Target {
         url,
-        id: media.id.unwrap_or_default(),
+        // no yt-dlp id: the title, so the line never shows `""`
+        id: media
+            .id
+            .filter(|i| !i.is_empty())
+            .unwrap_or_else(|| media.title.clone()),
         title: media.title,
         content_id: media.url,
         content_type: media.content_type,

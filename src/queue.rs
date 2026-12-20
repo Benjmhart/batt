@@ -12,8 +12,11 @@ use serde_json::{Value, json};
 /// The `customData` key that keeps the URL an item was added from: a yt-dlp stream URL expires
 /// and differs per format, so `remove` matches this, never `contentId`.
 pub const SOURCE_KEY: &str = "batt_source";
-/// Item ids per `QUEUE_GET_ITEMS`, so no reply nears the 64 KiB frame limit.
-const ITEMS_PER_REQUEST: usize = 20;
+/// Item ids per `QUEUE_GET_ITEMS`, so no reply nears the 64 KiB frame limit (an item carries
+/// its stream URL, a few KiB for some sites).
+const ITEMS_PER_REQUEST: usize = 10;
+/// Item ids per `QUEUE_REMOVE`, so no request nears the 64 KiB frame limit.
+const IDS_PER_REMOVE: usize = 1_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
@@ -129,7 +132,8 @@ pub async fn add(
     Ok(())
 }
 
-/// Removes every item added from `source`; `NotInQueue`, sending nothing, when there is none.
+/// Removes every item added from `source` among the first [`crate::castv2::MAX_QUEUE_IDS`];
+/// `NotInQueue`, sending nothing, when there is none.
 pub async fn remove(client: &CastClient, s: &Session, source: &str) -> Result<(), QueueError> {
     let (app, id) = (&s.app, s.media_session_id);
     let ids = client.queue_item_ids(app, id).await.map_err(rejected)?;
@@ -141,19 +145,21 @@ pub async fn remove(client: &CastClient, s: &Session, source: &str) -> Result<()
     if found.is_empty() {
         return Err(QueueError::NotInQueue);
     }
-    client
-        .queue_remove(app, id, &found)
-        .await
-        .map_err(rejected)?;
-    Ok(())
+    remove_ids(client, s, &found).await
 }
 
-/// Removes every item of the queue; an empty or absent queue sends nothing.
+/// Removes every item of the queue; an empty or absent queue sends nothing. Like `remove`, it
+/// sees only the first [`crate::castv2::MAX_QUEUE_IDS`] ids.
 pub async fn clear(client: &CastClient, s: &Session) -> Result<(), QueueError> {
-    let (app, id) = (&s.app, s.media_session_id);
-    let ids = client.queue_item_ids(app, id).await.map_err(rejected)?;
-    if !ids.is_empty() {
-        client.queue_remove(app, id, &ids).await.map_err(rejected)?;
+    let ids = client.queue_item_ids(&s.app, s.media_session_id).await;
+    remove_ids(client, s, &ids.map_err(rejected)?).await
+}
+
+/// `QUEUE_REMOVE` for `ids`, [`IDS_PER_REMOVE`] at a time; none sends nothing.
+async fn remove_ids(client: &CastClient, s: &Session, ids: &[i64]) -> Result<(), QueueError> {
+    for chunk in ids.chunks(IDS_PER_REMOVE) {
+        let sent = client.queue_remove(&s.app, s.media_session_id, chunk).await;
+        sent.map_err(rejected)?;
     }
     Ok(())
 }

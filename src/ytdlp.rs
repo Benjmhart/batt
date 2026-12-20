@@ -195,7 +195,8 @@ pub struct Media {
 
 #[derive(Debug, Deserialize)]
 struct Info {
-    id: Option<String>,
+    /// Any JSON value: an extractor may give a number, which must not fail the whole parse.
+    id: Option<serde_json::Value>,
     url: Option<String>,
     title: Option<String>,
     /// `Some(None)`: the key is there with `null`.
@@ -279,7 +280,10 @@ fn media(info: Info, first_of_playlist: bool) -> Result<Media, YtdlpError> {
         _ => (info.title.unwrap_or_default(), SITE_MIME),
     };
     Ok(Media {
-        id: info.id,
+        id: info.id.map(|v| match v {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        }),
         url,
         title,
         content_type,
@@ -508,6 +512,8 @@ mod tests {
         assert_eq!((m.live, m.id), (Some(false), None));
         let m = media(info(r#"{"id":"v1","url":"u"}"#), false).unwrap();
         assert_eq!(m.id.as_deref(), Some("v1"));
+        let m = media(info(r#"{"id":123,"url":"u"}"#), false).unwrap();
+        assert_eq!(m.id.as_deref(), Some("123"));
         assert_eq!(media(info(r#"{"url":"u"}"#), false).unwrap().live, None);
         let direct = r#"{"url":"u","title":"x","direct":true,"webpage_url_basename":"a.b.mkv"}"#;
         let m = media(info(direct), false).unwrap();

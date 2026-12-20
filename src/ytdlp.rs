@@ -181,6 +181,8 @@ pub struct Track {
 /// A resolved site URL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Media {
+    /// yt-dlp's video `id` (17.10 prints it), when the JSON has one.
+    pub id: Option<String>,
     pub url: String,
     pub title: String,
     pub content_type: &'static str,
@@ -193,6 +195,7 @@ pub struct Media {
 
 #[derive(Debug, Deserialize)]
 struct Info {
+    id: Option<String>,
     url: Option<String>,
     title: Option<String>,
     /// `Some(None)`: the key is there with `null`.
@@ -276,6 +279,7 @@ fn media(info: Info, first_of_playlist: bool) -> Result<Media, YtdlpError> {
         _ => (info.title.unwrap_or_default(), SITE_MIME),
     };
     Ok(Media {
+        id: info.id,
         url,
         title,
         content_type,
@@ -501,7 +505,9 @@ mod tests {
             (Some(true), "T", SITE_MIME)
         );
         let m = media(info(r#"{"url":"u","duration":12.5}"#), false).unwrap();
-        assert_eq!(m.live, Some(false));
+        assert_eq!((m.live, m.id), (Some(false), None));
+        let m = media(info(r#"{"id":"v1","url":"u"}"#), false).unwrap();
+        assert_eq!(m.id.as_deref(), Some("v1"));
         assert_eq!(media(info(r#"{"url":"u"}"#), false).unwrap().live, None);
         let direct = r#"{"url":"u","title":"x","direct":true,"webpage_url_basename":"a.b.mkv"}"#;
         let m = media(info(direct), false).unwrap();

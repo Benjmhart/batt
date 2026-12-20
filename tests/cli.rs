@@ -14,14 +14,7 @@ fn code(args: &[&str]) -> i32 {
 }
 
 /// Every stub command with every flag, long and short. All parse, so each reaches its stub.
-const PARSES: &[&[&str]] = &[
-    &["cast_site", "http://h/"],
-    &["add", "http://h/a"],
-    &["add", "http://h/a", "-n"],
-    &["add", "http://h/a", "--play-next"],
-    &["remove", "http://h/a"],
-    &["clear"],
-];
+const PARSES: &[&[&str]] = &[&["cast_site", "http://h/"]];
 
 /// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
 const IMPLEMENTED: &[&[&str]] = &[
@@ -128,6 +121,11 @@ const IMPLEMENTED: &[&[&str]] = &[
     &["save", "s.json"],
     &["restore"],
     &["restore", "s.json"],
+    &["add", "http://h/a"],
+    &["add", "http://h/a", "-n"],
+    &["add", "http://h/a", "--play-next"],
+    &["remove", "http://h/a"],
+    &["clear"],
 ];
 
 /// Every catt command name, for the compat-table check.

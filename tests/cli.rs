@@ -21,10 +21,6 @@ const PARSES: &[&[&str]] = &[
     &["add", "http://h/a", "--play-next"],
     &["remove", "http://h/a"],
     &["clear"],
-    &["save"],
-    &["save", "s.json"],
-    &["restore"],
-    &["restore", "s.json"],
 ];
 
 /// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
@@ -128,6 +124,10 @@ const IMPLEMENTED: &[&[&str]] = &[
     &["info", "-j"],
     &["info", "--json-output"],
     &["-d", "Den TV", "info", "-j"],
+    &["save"],
+    &["save", "s.json"],
+    &["restore"],
+    &["restore", "s.json"],
 ];
 
 /// Every catt command name, for the compat-table check.

@@ -199,6 +199,51 @@ async fn ac1_remote_video_waits_for_the_fetch() {
     assert!(http::request("GET", &url, "").await.is_none());
 }
 
+// AC1: an IDLE without `idleReason` (not started yet) keeps the wait; the track is served as
+// text/vtt; an IDLE with a reason ends the wait unfetched
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ac1_remote_video_bare_idle_still_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = file(dir.path(), "sub.vtt", VTT.as_bytes());
+    let args = ["cast", "http://media.invalid/a.mp4", "-s", &sub].map(str::to_owned);
+    let dmr = dmr("IDLE", &[], false).await;
+    dmr.state().fetch_tracks = false;
+    let port = dmr.port();
+    let run = tokio::spawn(async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        batt(port, &args).await
+    });
+    let mut load = None;
+    for _ in 0..250 {
+        load = dmr.take().into_iter().find(|(_, v)| v["type"] == "LOAD");
+        if load.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let load = load.expect("no LOAD").1;
+    let url = track(&load)["trackContentId"].as_str().unwrap();
+    let got = http::request("GET", url, "").await.expect("server gone");
+    assert_eq!(
+        (got.status, got.header("content-type"), got.body.as_slice()),
+        (200, Some("text/vtt;charset=utf-8"), VTT.as_bytes())
+    );
+    let r = run.await.unwrap();
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+
+    let dmr = self::dmr("IDLE", &[], false).await;
+    dmr.state().fetch_tracks = false;
+    let mut ended = media("IDLE", 0.0, None, None);
+    ended["idleReason"] = "ERROR".into();
+    dmr.state().after_load = vec![ended];
+    let r = batt(
+        dmr.port(),
+        &["cast", "http://media.invalid/a.mp4", "-s", &sub],
+    )
+    .await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+}
+
 // AC1: a device that never fetches the subtitles: the media ending ends the wait
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac1_remote_video_unfetched_ends_with_the_app() {
@@ -255,7 +300,7 @@ fn ac2_srt_to_vtt_and_decoding() {
 // AC2: a remote SubRip file is converted and served; a remote WebVTT is not
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac2_remote_subrip_is_converted() {
-    let base = remote(200, "application/x-subrip; charset=utf-8", Some(SRT.into())).await;
+    let base = remote(200, "Application/X-SubRip; charset=utf-8", Some(SRT.into())).await;
     let dmr = dmr("PLAYING", &[], false).await;
     let sub = format!("{base}/s.srt");
     let r = batt(
@@ -354,6 +399,34 @@ async fn ac3_remote_fetch_is_bounded() {
         "{:?}",
         start.elapsed()
     );
+
+    // https: the TLS config (ring provider, webpki roots) is built and the handshake fails
+    let tls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/s.vtt", tls.local_addr().unwrap());
+    std::thread::spawn(move || drop(tls.accept()));
+    let r = load(url, Duration::from_secs(10)).await.unwrap();
+    assert!(matches!(r, Err(SubsError::Fetch(_))), "{r:?}");
+
+    // through the CLI: exit 1 with the fetch error, the device never asked
+    let dmr = dmr("PLAYING", &[], false).await;
+    let r = batt(
+        dmr.port(),
+        &[
+            "cast",
+            "http://media.invalid/a.mp4",
+            "-s",
+            &format!("{base}/hang.vtt"),
+        ],
+    )
+    .await;
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .starts_with("Error: Remote subtitles file could not be fetched: "),
+        "{}",
+        r.stderr
+    );
+    assert!(dmr.take().is_empty());
 }
 
 // AC4 (unit): the search next to a local video
@@ -401,6 +474,11 @@ async fn ac4_auto_find_and_options() {
     assert!(load["media"].get("tracks").is_none(), "{load}");
     assert!(load.get("activeTrackIds").is_none(), "{load}");
 
+    // a relative video path: its directory is the working directory
+    let r = batt_in(dir.path(), dmr.port(), &["cast", "film.mp4"]).await;
+    assert_eq!(r.code, 0);
+    assert_eq!(track(&the_load(&dmr))["name"], "Film.EN");
+
     // a remote video named like the file next to the working directory
     let plain = self::dmr("PLAYING", &[], false).await;
     let r = batt_in(
@@ -438,6 +516,9 @@ async fn ac5_subtitle_errors() {
         assert_eq!((r.code, r.stdout.as_str(), r.stderr), (1, "", want));
     }
     assert!(dmr.take().is_empty());
+    let upper = file(dir.path(), "S.VTT", VTT.as_bytes());
+    let got = subs::source(std::ffi::OsStr::new(&upper)).unwrap();
+    assert_eq!(got, Source::Local(upper.into()));
     // the encoding error, through its read-failure seam (a directory cannot be read as a file)
     let e = subs::load_local(dir.path()).unwrap_err();
     assert_eq!(
@@ -464,6 +545,8 @@ fn with_tracks(state: &str) -> Value {
     m["media"]["tracks"] = json!([
         { "trackId": 2, "type": "TEXT", "name": "English", "language": "en" },
         { "trackId": 5, "type": "AUDIO", "name": "Main" },
+        { "trackId": 7, "type": "TEXT" },
+        { "type": "TEXT", "name": "no id" },
     ]);
     m
 }
@@ -501,7 +584,7 @@ async fn ac6_list_off_select() {
         let r = batt(dmr.port(), &["subs", "-l"]).await;
         assert_eq!(
             (r.code, r.stdout.as_str(), r.stderr.as_str()),
-            (0, "2\tEnglish\n", "")
+            (0, "2\tEnglish\n7\t\n", "")
         );
         assert!(edits(&dmr).is_empty());
     }
@@ -513,7 +596,7 @@ async fn ac6_list_off_select() {
     assert_eq!(r.code, 0);
     assert_eq!(edits(&dmr), [json!([3])]);
     let r = batt(dmr.port(), &["subs", "-n", "-l", "2"]).await;
-    assert_eq!((r.code, r.stdout.as_str()), (0, "2\tEnglish\n"));
+    assert_eq!((r.code, r.stdout.as_str()), (0, "2\tEnglish\n7\t\n"));
     assert_eq!(edits(&dmr), [json!([]), json!([2])]);
     // no session at all: an empty list
     let dmr = dmr_with(None).await;

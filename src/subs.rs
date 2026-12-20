@@ -179,7 +179,7 @@ fn fetch(url: &str, timeout: Duration) -> Result<SubsInfo, SubsError> {
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains(SUBRIP));
+        .is_some_and(|v| v.to_ascii_lowercase().contains(SUBRIP));
     if !subrip {
         return Ok(SubsInfo::Url(url.to_owned()));
     }

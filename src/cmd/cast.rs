@@ -301,6 +301,7 @@ async fn cast(
         replied: false,
         session: None,
         state: None,
+        idle_reason: false,
     };
     client.send(&app, NS_MEDIA, &load).await?;
     // catt's block_until_active (catt/controllers.py:610-619)
@@ -335,12 +336,17 @@ async fn cast(
         }
     }
     // a remote video: stay until the device fetched its subtitles once (catt joins the
-    // server's thread); its media ending first, or the device going, ends the wait too
+    // server's thread); its media ending first, or the device going, ends the wait too. An
+    // IDLE without an `idleReason` is a session that has not started yet (Cast media spec),
+    // not an end: the device may still fetch.
     if let Some(s) = sub_server
         .as_mut()
         .filter(|_| plan.local.is_none() && !args.block)
     {
-        let ended = |w: &Watch| matches!(w.state.as_deref(), Some("IDLE" | "UNKNOWN"));
+        let ended = |w: &Watch| match w.state.as_deref() {
+            Some("IDLE") => w.idle_reason,
+            s => s == Some("UNKNOWN"),
+        };
         tokio::select! {
             () = s.finished() => {}
             r = watch.until(ended) => match r {
@@ -364,6 +370,8 @@ struct Watch {
     /// The media session the `LOAD` started: the first one a status names from its reply on.
     session: Option<i64>,
     state: Option<String>,
+    /// The last status of the session carried an `idleReason` (an IDLE that is an end).
+    idle_reason: bool,
 }
 
 impl Watch {
@@ -395,6 +403,7 @@ impl Watch {
                         }
                         if let Some(p) = s["playerState"].as_str() {
                             self.state = Some(p.to_owned());
+                            self.idle_reason = s["idleReason"].is_string();
                         }
                     }
                 }

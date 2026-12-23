@@ -190,6 +190,48 @@ async fn controller_conn(fake: Arc<CastFake>, url: &str) -> FakeConn {
     serve_success(conn, url).await
 }
 
+/// Script a binary run whose forced relaunch STOP is refused with `INVALID_COMMAND`.
+async fn controller_conn_stop_error(fake: Arc<CastFake>) -> FakeConn {
+    let probe = tokio::spawn({
+        let fake = Arc::clone(&fake);
+        async move {
+            let _ = fake.accept().await;
+        }
+    });
+    let _ = probe.await;
+    let mut conn = fake.accept().await;
+    // Controller::connect: `CONNECT` to receiver-0, then its `GET_STATUS`.
+    let (_, v) = conn.recv_on(NS_CONNECTION).await;
+    assert_eq!(v["type"], "CONNECT");
+    let (_, v) = conn.recv_on(NS_RECEIVER).await;
+    assert_eq!(v["type"], "GET_STATUS");
+    conn.send(RECEIVER, NS_RECEIVER, &status_reply(&v["requestId"], &[]))
+        .await;
+    // cast_site: `running()` sees DashCast already running.
+    let (_, v) = conn.recv_on(NS_RECEIVER).await;
+    assert_eq!(v["type"], "GET_STATUS");
+    conn.send(
+        RECEIVER,
+        NS_RECEIVER,
+        &status_reply(&v["requestId"], &[dash_app("Application is starting")]),
+    )
+    .await;
+    // STOP is refused for a reason other than the session already being gone.
+    let (_, v) = conn.recv_on(NS_RECEIVER).await;
+    assert_eq!(v["type"], "STOP");
+    conn.send(
+        RECEIVER,
+        NS_RECEIVER,
+        &json!({
+            "type": "INVALID_REQUEST",
+            "requestId": v["requestId"],
+            "reason": "INVALID_COMMAND",
+        }),
+    )
+    .await;
+    conn
+}
+
 // AC1: launch DashCast, wait for `Application ready`, then send the load message. The recorded
 // sequence is `CONNECT`, `LAUNCH 84912283`, `CONNECT` to the app transport, one dashcast
 // message with the exact body.
@@ -482,6 +524,142 @@ async fn ac3_forced_relaunch_when_already_running() {
             Some(DASHCAST_APP)
         );
     }).await;
+}
+
+// AC3: a failed STOP must not be swallowed; the run fails with the STOP error and never launches.
+#[tokio::test]
+async fn ac3_stop_failure_is_an_error() {
+    within(async {
+        let (client, mut dev) = connected().await;
+        let running = dash_app("Application is starting");
+        let (result, ()) =
+            tokio::join!(site::cast_site(&client, "https://example.org/", T), async {
+                // `running()` sees DashCast
+                let (_, v) = dev.recv_on(NS_RECEIVER).await;
+                assert_eq!(v["type"], "GET_STATUS");
+                dev.send(
+                    RECEIVER,
+                    NS_RECEIVER,
+                    &status_reply(&v["requestId"], &[running]),
+                )
+                .await;
+                // the forced relaunch sends STOP, which the device rejects for a reason other
+                // than the session already being gone
+                let (_, v) = dev.recv_on(NS_RECEIVER).await;
+                assert_eq!(v["type"], "STOP");
+                dev.send(
+                    RECEIVER,
+                    NS_RECEIVER,
+                    &json!({
+                        "type": "INVALID_REQUEST",
+                        "requestId": v["requestId"],
+                        "reason": "INVALID_COMMAND",
+                    }),
+                )
+                .await;
+                // the error must end the run before `launch()` sends anything
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), dev.recv_on(NS_RECEIVER))
+                        .await
+                        .is_err(),
+                    "cast_site continued after a failed STOP: {:?}",
+                    dev.sent
+                );
+            });
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, site::SiteError::Cast(castv2::CastError::Protocol(_))),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "Cast protocol error: INVALID_REQUEST reply: INVALID_COMMAND"
+        );
+    })
+    .await;
+}
+
+// AC3: STOP can fail only because the app is already gone (`INVALID_SESSION_ID`); then the
+// relaunch continues to LAUNCH.
+#[tokio::test]
+async fn ac3_stop_already_gone_continues_to_launch() {
+    within(async {
+        let (client, mut dev) = connected().await;
+        let running = dash_app("Application is starting");
+        let (result, ()) = tokio::join!(
+            site::cast_site(&client, "https://example.org/", T),
+            async {
+                // `running()` sees DashCast
+                let (_, v) = dev.recv_on(NS_RECEIVER).await;
+                assert_eq!(v["type"], "GET_STATUS");
+                dev.send(RECEIVER, NS_RECEIVER, &status_reply(&v["requestId"], &[running.clone()]))
+                    .await;
+                // STOP says the session is already gone: that is not a failure
+                let (_, v) = dev.recv_on(NS_RECEIVER).await;
+                assert_eq!(v["type"], "STOP");
+                dev.send(
+                    RECEIVER,
+                    NS_RECEIVER,
+                    &json!({
+                        "type": "INVALID_REQUEST",
+                        "requestId": v["requestId"],
+                        "reason": "INVALID_SESSION_ID",
+                    }),
+                )
+                .await;
+                // `launch()`: sends `LAUNCH` anyway
+                let (_, v) = dev.recv_on(NS_RECEIVER).await;
+                assert_eq!(v["type"], "GET_STATUS");
+                dev.send(RECEIVER, NS_RECEIVER, &status_reply(&v["requestId"], &[])).await;
+                let (_, v) = dev.recv_on(NS_RECEIVER).await;
+                assert_eq!(v["type"], "LAUNCH");
+                assert_eq!(v["appId"], DASHCAST_APP);
+                dev.send(
+                    RECEIVER,
+                    NS_RECEIVER,
+                    &status_reply(&v["requestId"], &[running]),
+                )
+                .await;
+                // readiness, then the load message
+                dev.send(
+                    RECEIVER,
+                    NS_RECEIVER,
+                    &status_reply(&json!(0), &[dash_app("Application ready")]),
+                )
+                .await;
+                let (m, v) = dev.recv_on(DASHCAST_NS).await;
+                assert_eq!(m.destination_id, DASHCAST_TRANSPORT);
+                assert_eq!(
+                    v,
+                    json!({ "url": "https://example.org/", "force": true, "reload": false, "reload_time": 0 })
+                );
+            }
+        );
+        result.unwrap();
+    })
+    .await;
+}
+
+// AC3 through the binary: a failed STOP is `Error: <message>.` and exit 1.
+#[tokio::test]
+async fn ac3_binary_stop_failure_exits_1() {
+    within(async {
+        let fake = Arc::new(CastFake::start().await);
+        let serve = tokio::spawn(controller_conn_stop_error(Arc::clone(&fake)));
+        let run = batt(port(&fake), &["cast_site", "https://example.org/"], None).await;
+
+        let _conn = serve.await.unwrap();
+        assert_eq!(run.code, 1, "{}", run.stderr);
+        assert_eq!(
+            run.stdout,
+            "Casting https://example.org/ on \"127.0.0.1\"...\n"
+        );
+        assert_eq!(
+            run.stderr,
+            "Error: Cast protocol error: INVALID_REQUEST reply: INVALID_COMMAND.\n"
+        );
+    })
+    .await;
 }
 
 // AC4: no `Application ready` within the wait; the exact error. The wait is injected short so

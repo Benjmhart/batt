@@ -523,6 +523,40 @@ async fn ac4_never_ready_times_out() {
     .await;
 }
 
+// AC4 through the binary: the ready wait is the CLI default (30 s, not injectable), so the
+// never-ready case stays the library test above. What the binary can do is fail fast before
+// any Cast contact: `-d 127.0.0.1` with nothing on the probe port.
+#[tokio::test]
+async fn ac4_binary_no_device_at_port() {
+    within(async {
+        // bind and drop so the TCP probe is refused immediately instead of timing out
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_batt"));
+        cmd.args(["-d", "127.0.0.1", "cast_site", "https://example.org/"])
+            .current_dir(home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("HOME", home.path())
+            .env("APPDATA", home.path())
+            .env("BATT_CAST_PORT", port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+            .await
+            .expect("batt did not end")
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        assert_eq!(out.status.code().unwrap(), 1);
+        assert_eq!(text(out.stdout), "");
+        assert_eq!(text(out.stderr), "Error: No device found at 127.0.0.1.\n");
+    })
+    .await;
+}
+
 // AC5: a URL without `://` is refused before any device is contacted.
 #[tokio::test]
 async fn ac5_local_url_refused() {

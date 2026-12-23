@@ -351,8 +351,11 @@ async fn ac2_url_sent_after_ready() {
             .await;
             // the fake delays `Application ready` by 300 ms: no DashCast message yet
             tokio::time::sleep(Duration::from_millis(300)).await;
+            // an early send would already be on the wire and readable now: it must not be there
             assert!(
-                dev.sent.iter().all(|m| m.namespace != DASHCAST_NS),
+                tokio::time::timeout(Duration::from_millis(100), dev.recv_on(DASHCAST_NS))
+                    .await
+                    .is_err(),
                 "the URL message was sent before the app was ready: {:?}",
                 dev.sent
             );

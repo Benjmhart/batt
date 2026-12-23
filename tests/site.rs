@@ -262,6 +262,40 @@ async fn ac1_cast_site_sends_load_after_ready() {
                 .as_str(),
             Some(DASHCAST_APP)
         );
+        // AC1 recorded sequence: `CONNECT`, `LAUNCH 84912283`, `CONNECT` to the app
+        // transport, exactly one dashcast message with the exact body
+        let kinds: Vec<(&str, Option<String>)> = dev
+            .sent
+            .iter()
+            .map(|m| {
+                let t = m
+                    .payload
+                    .as_deref()
+                    .and_then(|p| serde_json::from_str::<Value>(p).ok())
+                    .and_then(|v| v["type"].as_str().map(str::to_owned));
+                (m.namespace.as_str(), t)
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (NS_CONNECTION, Some("CONNECT".to_owned())), // the controller's `CONNECT` to receiver-0
+                (NS_RECEIVER, Some("GET_STATUS".to_owned())), // `running()`: DashCast not running yet
+                (NS_RECEIVER, Some("GET_STATUS".to_owned())), // `launch()`: still not running
+                (NS_RECEIVER, Some("LAUNCH".to_owned())),     // the forced relaunch
+                (NS_CONNECTION, Some("CONNECT".to_owned())),  // `send` joins the app transport
+                (DASHCAST_NS, None),                          // the load message carries no `type`
+            ]
+        );
+        assert_eq!(dev.sent[4].destination_id, DASHCAST_TRANSPORT); // the app transport
+        assert_eq!(
+            dev.sent
+                .iter()
+                .filter(|m| m.namespace == DASHCAST_NS)
+                .count(),
+            1,
+            "exactly one dashcast message"
+        );
     })
     .await;
 }

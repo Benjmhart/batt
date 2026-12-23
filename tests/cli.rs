@@ -14,10 +14,12 @@ fn code(args: &[&str]) -> i32 {
 }
 
 /// Every stub command with every flag, long and short. All parse, so each reaches its stub.
-const PARSES: &[&[&str]] = &[&["cast_site", "http://h/"]];
+/// `cast_site` moved to `IMPLEMENTED` by 17.12; `PARSES` holds only stub commands.
+const PARSES: &[&[&str]] = &[];
 
 /// Implemented commands with every flag: they parse, checked through `--help` (exit 0) so no run touches the LAN.
 const IMPLEMENTED: &[&[&str]] = &[
+    &["cast_site", "--help"],
     &[
         "cast",
         "http://h/a.mp4",
@@ -192,6 +194,7 @@ fn implemented_commands_parse_with_help() {
 #[test]
 fn usage_errors_exit_2_on_stderr() {
     let cases: &[&[&str]] = &[
+        &["cast_site"],
         &["-V"],
         &["pause", "-d", "X"],
         &["play-toggle"],

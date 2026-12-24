@@ -52,15 +52,10 @@ pub async fn cast_site(
     let mut ready = client.subscribe(&[NS_RECEIVER]);
     // Forced relaunch (catt's `prep_app` with `force_launch=True`): `launch` re-joins a running
     // DashCast without sending `LAUNCH`, so stop it first when it already runs; `launch` then
-    // sends `LAUNCH` again.
+    // sends `LAUNCH` again. Any STOP failure is reported (the app exiting between the status
+    // read and the STOP is an accepted race).
     if let Some(running) = client.running(DASHCAST_APP).await? {
-        if let Err(err) = client.stop(&running.session_id).await {
-            // A STOP is only harmless when the session was already gone; any other failure is
-            // reported instead of being swallowed.
-            if !stop_already_gone(&err) {
-                return Err(SiteError::Cast(err));
-            }
-        }
+        client.stop(&running.session_id).await?;
     }
     let app = client.launch(DASHCAST_APP).await?;
     wait_for_ready(&mut ready, DASHCAST_APP, ready_within).await?;
@@ -69,19 +64,11 @@ pub async fn cast_site(
         .send(&app, DASHCAST_NS, &body)
         .await
         .map_err(SiteError::Cast)?;
+    // `send` is fire-and-forget: yield once so the writer flushes the load message onto the wire
+    // before `cast_site` returns. Without this, a command-line run can exit (and close the
+    // connection) before the queued load is written.
+    tokio::task::yield_now().await;
     Ok(())
-}
-
-/// Whether a failed receiver `STOP` only means the session was already gone: the device answered
-/// `INVALID_SESSION_ID` (the reason means there is no such running session to stop).
-fn stop_already_gone(err: &CastError) -> bool {
-    let CastError::Protocol(text) = err else {
-        return false;
-    };
-    let Some((kind, reason)) = text.split_once(" reply: ") else {
-        return false;
-    };
-    matches!(kind, "INVALID_REQUEST" | "ERROR") && reason == "INVALID_SESSION_ID"
 }
 
 /// Waits for an unsolicited `RECEIVER_STATUS` whose `app_id` entry says `Application ready`.

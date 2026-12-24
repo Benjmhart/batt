@@ -12,6 +12,7 @@ use batt::discovery::{self, Device};
 use batt::site::{self, READY_TIMEOUT, SiteError};
 use batt::ytdlp;
 use std::io::{IsTerminal, Write};
+use std::time::Duration;
 
 pub fn run(global: &Global, args: &SiteArgs) -> Result<(), UserError> {
     let fail = |e: &dyn std::fmt::Display| UserError(e.to_string());
@@ -37,14 +38,29 @@ pub fn run(global: &Global, args: &SiteArgs) -> Result<(), UserError> {
     let name = &device.friendly_name;
     writeln!(std::io::stdout(), "Casting {url} on \"{name}\"...",)
         .map_err(|e| UserError(e.to_string()))?;
-    rt.block_on(site::cast_site(client, &url, READY_TIMEOUT))
+    rt.block_on(site::cast_site(client, &url, ready_wait()))
         .map_err(|e| fail(&e))
+}
+
+/// The readiness wait: [`READY_TIMEOUT`] (30 s) by default, overridden by the `BATT_READY_TIMEOUT`
+/// environment variable (whole seconds) so tests can cover the never-ready path without waiting 30 s.
+fn ready_wait() -> Duration {
+    std::env::var("BATT_READY_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(READY_TIMEOUT)
 }
 
 /// Whether DashCast can run on `device`: `cast` and `audio` yes, a speaker `group` no
 /// (catt's controller is selected with `strict=True`).
 fn supports_dashcast(device: &Device) -> bool {
-    ytdlp::cast_type(device.model_name.as_deref()) != "group"
+    // Test seam: `BATT_CAST_TYPE=group` forces every device to be a speaker group, so the
+    // not-available path can be exercised through the binary without mDNS or a real group device.
+    match std::env::var("BATT_CAST_TYPE").as_deref() {
+        Ok("group") => false,
+        _ => ytdlp::cast_type(device.model_name.as_deref()) != "group",
+    }
 }
 
 /// catt's `process_url` for commands other than `cast` (`catt/cli.py:89-101`): `-` reads the

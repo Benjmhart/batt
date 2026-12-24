@@ -25,12 +25,6 @@ pub struct Global {
 #[error("{0}")]
 pub struct UserError(pub String);
 
-impl UserError {
-    pub fn not_implemented() -> Self {
-        Self("not implemented yet".into())
-    }
-}
-
 /// The device a command talks to: `-d`, else the config default, through the aliases (catt's order).
 /// `None`: neither is set (the command then takes the first device found). An unreadable config is
 /// an error, as in catt, rather than a silent fall back to some other device.

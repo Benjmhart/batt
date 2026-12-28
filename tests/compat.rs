@@ -6,7 +6,8 @@
 //! temporary config folder and the stub `tests/fixtures/yt-dlp` first on `PATH`. The stories' own
 //! tests go deeper. Never the LAN: `scan` always browses it, so its two rows go through
 //! `batt::discovery::scan_to` with an injected device list, the binary only for what ends before.
-#![cfg(unix)]
+// (batt keeps its config elsewhere on macOS, and a file name there is always UTF-8)
+#![cfg(target_os = "linux")]
 
 mod support;
 #[allow(dead_code)] // its `main` and its command line
@@ -16,6 +17,7 @@ mod tv;
 use batt::castv2::{self, CastClient, LoadRequest, NS_MEDIA};
 use batt::discovery::{self, Device, DiscoveryError};
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -109,16 +111,20 @@ fn rows(doc: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// The test functions of a Rust source: the `fn` after each `#[test]` or `#[tokio::test...]`.
+/// The test functions of a Rust source: the `fn` after each `#[test]` or `#[tokio::test...]`,
+/// but not an `#[ignore]`d one, which proves nothing.
 fn tests(source: &str) -> Vec<&str> {
     let mut found = Vec::new();
-    let mut test = false;
+    let (mut test, mut ignored) = (false, false);
     for line in source.lines() {
         test |= line == "#[test]" || line.starts_with("#[tokio::test");
+        ignored |= line.starts_with("#[ignore");
         let name = line.split_once("fn ").filter(|_| test);
         if let Some((_, rest)) = name {
-            found.push(rest.split('(').next().unwrap());
-            test = false;
+            if !ignored {
+                found.push(rest.split('(').next().unwrap());
+            }
+            (test, ignored) = (false, false);
         }
     }
     found
@@ -151,8 +157,10 @@ fn problems(doc: &str, source: &str) -> Vec<String> {
         if status != "same" && reason.is_empty() {
             wrong.push(format!("{what}: status `{status}`"));
         }
-        // `cast -s/--subtitles SUB` in the first cell's first code span: a command, a flag
-        let code = what.split('`').nth(1).unwrap_or_default();
+        // `cast -s/--subtitles SUB` as the whole first cell: a command, a flag. With more text
+        // (`cast` site and YouTube URLs) it is a row about a part of it
+        let code = what.strip_prefix('`').and_then(|w| w.strip_suffix('`'));
+        let code = code.unwrap_or_default();
         let mut words = code.split(' ').peekable();
         let command = words.next_if(|w| !w.starts_with('-')).unwrap_or_default();
         let flag = words.next().filter(|w| w.starts_with('-'));
@@ -193,6 +201,11 @@ fn table_check_finds_mutations() {
     finds(&gone, SOURCE, "no row for `pause `");
     let gone = TABLE.replace(&format!("{}\n", line("subs_off")), "");
     finds(&gone, SOURCE, "no row for `subs -n/--off`");
+    let gone = TABLE.replace(&format!("{}\n", line("cast")), "");
+    finds(&gone, SOURCE, "no row for `cast `");
+    // a test that never runs
+    let ignored = SOURCE.replace("async fn pause()", "#[ignore]\nasync fn pause()");
+    finds(TABLE, &ignored, "no test function `pause`");
     // a test renamed, in the table and in the source
     let renamed = TABLE.replace("| `pause` | same", "| `paused` | same");
     finds(&renamed, SOURCE, "no test function `paused`");
@@ -248,7 +261,9 @@ fn catt_diff_names_rows() {
 const DMR: &str = "CC1AD845";
 const URL: &str = "http://h/clip.mp4";
 const SITE: &str = "https://site.invalid/watch?v=1";
-const PLAYING: &str = "Playing \"clip\" on \"127.0.0.1\"...\n";
+/// What `cast clip.mp4` prints.
+const SERVED: &str = "Casting local file clip.mp4...\nPlaying \"clip\" on \"127.0.0.1\"...\n\
+                      Serving local file(s).\n";
 
 /// A device, and the folder batt runs in (its config folder too).
 struct Tv {
@@ -283,10 +298,11 @@ impl Run {
         self.sent
     }
 
-    /// `Error: <message>.`, exit 1, and nothing sent.
+    /// `Error: <message>.`, exit 1, no output and nothing sent.
     #[track_caller]
     fn error(self, message: &str) {
-        assert_eq!(self.stderr, format!("Error: {message}.\n"));
+        let stderr = format!("Error: {message}.\n");
+        assert_eq!((self.stdout, self.stderr), (String::new(), stderr));
         assert_eq!(self.code, 1);
         assert_eq!(self.sent, Vec::<Value>::new());
     }
@@ -360,7 +376,7 @@ impl Tv {
     }
 
     /// `batt <args>`: the caller names the device.
-    async fn run(&self, args: &[&str], env: &[(&str, &str)], stdin: &str) -> Run {
+    async fn run<A: AsRef<OsStr>>(&self, args: &[A], env: &[(&str, &str)], stdin: &str) -> Run {
         let home = self.home.path();
         let path = std::env::var("PATH").unwrap_or_default();
         let input = home.join("stdin");
@@ -480,9 +496,23 @@ async fn opt_device() {
     tv.write("catt/catt.cfg", cfg);
     let r = tv.run(&["--device", "DEN", "status"], &[], "").await;
     r.ok(FILM_STATUS);
-    // nothing listens there
-    let r = tv.batt_with(&["pause"], &[("BATT_CAST_PORT", "1")], "");
-    r.await.error("No device found at 127.0.0.1");
+    tv.run(&["status"], &[], "").await.ok(FILM_STATUS);
+    // nothing listens there: exit 1, whatever the command
+    for args in [
+        "pause",
+        "play_toggle",
+        "stop",
+        "stop -f",
+        "clear",
+        "subs -n",
+        "subs -l",
+        "volume 5",
+        "volumemute",
+    ] {
+        let args: Vec<&str> = args.split(' ').collect();
+        let r = tv.batt_with(&args, &[("BATT_CAST_PORT", "1")], "");
+        r.await.error("No device found at 127.0.0.1");
+    }
     // after the command it is unknown; a scoped IPv6 address is a name to batt
     usage_error("pause", &["-d", "127.0.0.1"]);
     assert!(discovery::is_ip_address("fe80::1"));
@@ -616,8 +646,7 @@ async fn cast() {
     // a local file is served until it ends
     let tv = loads(&["PLAYING", "IDLE"]).await;
     tv.write("clip.mp4", "film");
-    let out = format!("Casting local file clip.mp4...\n{PLAYING}Serving local file(s).\n");
-    tv.batt(&["cast", "clip.mp4"]).await.ok(&out);
+    tv.batt(&["cast", "clip.mp4"]).await.ok(SERVED);
     assert_eq!(tv.dmr.state().fetched, [Some((200, b"film".to_vec()))]);
     let r = tv.batt(&["cast", "nosuch.mp4"]).await;
     r.error("The chosen file does not exist");
@@ -627,22 +656,41 @@ async fn cast() {
 #[tokio::test]
 async fn cast_ytdlp_urls() {
     let tv = playing().await;
+    let video = tv.read("video.json");
+    let thumbnail = video.replacen('{', r#"{"thumbnail": "https://cdn.invalid/v1.jpg", "#, 1);
+    tv.write("video.json", &thumbnail);
     let sent = tv.batt(&["cast", SITE]).await.ok(&casting(SITE, "A Video"));
     // in the DMR, whatever the site
     assert_eq!(
         load(&sent)["media"]["contentId"],
         "https://cdn.invalid/v1.mp4"
     );
-    assert!(load(&sent)["media"]["metadata"].get("images").is_none());
+    // no thumbnail, though yt-dlp gives one
+    let metadata = json!({ "metadataType": 0, "title": "A Video" });
+    assert_eq!(load(&sent)["media"]["metadata"], metadata);
     assert!(
         tv.ytdlp().ends_with(&format!("\n--\n{SITE}\n")),
         "{}",
         tv.ytdlp()
     );
     let r = tv
-        .batt_with(&["cast", SITE], &[("STUB_EXIT", "1")], "")
+        .batt_with(
+            &["cast", SITE],
+            &[("STUB_EXIT", "1"), ("STUB_ERR", "ERROR: x")],
+            "",
+        )
         .await;
     r.error("Remote resource not found");
+    // no one URL to play, as with `-y format=a+b`; a playlist whose entry fails
+    tv.write("merged.json", r#"{"id": "v1", "title": "A Video"}"#);
+    let path = |name: &str| tv.home.path().join(name).to_str().unwrap().to_owned();
+    for (json, code) in [("merged.json", "0"), ("playlist.json", "1")] {
+        let _ = std::fs::remove_file(tv.home.path().join("stub.log.count"));
+        let json = path(json);
+        let env = [("STUB_JSON", json.as_str()), ("STUB_EXIT_2", code)];
+        let r = tv.batt_with(&["cast", SITE], &env, "").await;
+        r.error("yt-dlp extractor failed");
+    }
 }
 
 #[tokio::test]
@@ -651,8 +699,8 @@ async fn cast_subtitles() {
     tv.write("clip.mp4", "film");
     tv.write("a.srt", "1\n00:00:01,000 --> 00:00:02,500\nHello\n");
     let r = tv.batt(&["cast", "clip.mp4", "--subtitles", "a.srt"]).await;
-    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
-    let load = load(&r.sent);
+    let sent = r.ok(SERVED);
+    let load = load(&sent);
     assert_eq!(load["activeTrackIds"], json!([1]));
     let track = &load["media"]["tracks"][0];
     assert_eq!(
@@ -670,6 +718,19 @@ async fn cast_subtitles() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(tv.dmr.state().fetched[1], Some((200, vtt)));
+    // the standalone fake logs the type it was served, and has a subtitle URL
+    let (cast, http, log) = standalone(tv.home.path(), "idle").await;
+    let env = [("BATT_CAST_PORT", cast.rsplit_once(':').unwrap().1)];
+    let r = tv.batt_with(&["cast", URL, "-s", "a.srt"], &env, "").await;
+    r.ok(&format!("{}Serving local file(s).\n", casting(URL, "clip")));
+    let lines = logged(&log, "WEBVTT").await;
+    let served = lines.iter().find(|l| l["text"].is_string()).unwrap();
+    assert_eq!(served["contentType"], "text/vtt;charset=utf-8");
+    let url = format!("http://{http}/sub.vtt");
+    let sent = tv.batt(&["cast", URL, "-s", &url]).await;
+    let sent = sent.ok(&casting(URL, "clip"));
+    let track = &sent.last().unwrap()["media"]["tracks"][0];
+    assert_eq!(track["trackContentId"], url.as_str());
     let r = tv.batt(&["cast", "clip.mp4", "-s", "nosuch.srt"]).await;
     r.error("Subtitles file [nosuch.srt] does not exist");
     let r = tv.batt(&["cast", "clip.mp4", "-s", "clip.mp4"]).await;
@@ -702,7 +763,11 @@ async fn cast_random_play() {
         ("BATT_TEST_RANDOM_INDEX", "2"),
     ];
     let r = tv.batt_with(&["cast", "-r", SITE], &env, "").await;
-    r.ok(&casting(SITE, "A Video"));
+    let sent = r.ok(&casting(SITE, "A Video"));
+    assert_eq!(
+        load(&sent)["media"]["contentId"],
+        "https://cdn.invalid/v1.mp4"
+    );
     let picked = "\n--\nhttps://site.invalid/watch?v=e2\n";
     assert!(tv.ytdlp().ends_with(picked), "{}", tv.ytdlp());
     // without it the first entry plays, with catt's warning
@@ -723,9 +788,8 @@ async fn cast_no_subs() {
         (&["cast", "clip.mp4"][..], true),
         (&["cast", "--no-subs", "clip.mp4"], false),
     ] {
-        let r = tv.batt(args).await;
-        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{args:?}");
-        assert_eq!(load(&r.sent)["media"].get("tracks").is_some(), tracks);
+        let sent = tv.batt(args).await.ok(SERVED);
+        assert_eq!(load(&sent)["media"].get("tracks").is_some(), tracks);
     }
 }
 
@@ -736,7 +800,11 @@ async fn cast_no_playlist() {
     r.ok(&casting(SITE, "A Video"));
     assert!(!tv.ytdlp().contains("--no-playlist\n"), "{}", tv.ytdlp());
     let r = tv.batt(&["cast", "-n", SITE]).await;
-    r.ok(&casting(SITE, "A Video"));
+    let sent = r.ok(&casting(SITE, "A Video"));
+    assert_eq!(
+        load(&sent)["media"]["contentId"],
+        "https://cdn.invalid/v1.mp4"
+    );
     assert!(tv.ytdlp().contains("--no-playlist\n"), "{}", tv.ytdlp());
 }
 
@@ -750,15 +818,37 @@ async fn cast_ytdl_option() {
         "retries=3",
         "--ytdl-option",
         "format=best",
+        "-y",
+        "playlist_items=[1, 3]",
+        "-y",
+        "noplaylist=TRUE",
+        "-y",
+        "geo_bypass=false",
     ];
-    tv.batt(&args).await.ok(&casting(SITE, "A Video"));
+    let sent = tv.batt(&args).await.ok(&casting(SITE, "A Video"));
+    assert_eq!(
+        load(&sent)["media"]["contentId"],
+        "https://cdn.invalid/v1.mp4"
+    );
+    for flags in [
+        "--playlist-items\n1,3\n",
+        "--no-playlist\n",
+        "--no-geo-bypass\n",
+    ] {
+        assert!(tv.ytdlp().contains(flags), "{flags}: {}", tv.ytdlp());
+    }
     assert!(tv.ytdlp().contains("--retries\n3\n"), "{}", tv.ytdlp());
     assert!(tv.ytdlp().contains("--format\nbest\n"), "{}", tv.ytdlp());
     let r = tv.batt(&["cast", SITE, "-y", "bogus=1"]).await;
     r.error("Unsupported yt-dlp option \"bogus\"");
+    let r = tv.batt(&["cast", SITE, "-y", "password=true"]).await;
+    r.error("Invalid value for yt-dlp option \"password\"");
     // a direct URL needs no yt-dlp: the option is not even read
     let r = tv.batt(&["cast", URL, "-y", "bogus=1"]).await;
-    r.ok(&casting(URL, "clip"));
+    assert_eq!(
+        load(&r.ok(&casting(URL, "clip")))["media"]["contentId"],
+        URL
+    );
     usage_error("cast", &["u", "-y", "novalue"]);
 }
 
@@ -801,10 +891,20 @@ async fn cast_block() {
     // the content cannot be fetched (nothing listens there), which the fake does not mind
     let url = "http://127.0.0.1:1/clip.mp4";
     for flag in ["-b", "--block"] {
-        tv.batt(&["cast", url, flag])
-            .await
-            .ok(&casting(url, "clip"));
+        let r = tv.batt(&["cast", url, flag]).await;
+        let sent = r.ok(&casting(url, "clip"));
+        assert_eq!(load(&sent)["media"]["contentId"], url);
     }
+    // it plays and does not end: batt stays with -b (3 s, more than its 2 s wait for PLAYING
+    // here, so it is not that wait), and goes without
+    let tv = loads(&["PLAYING"]).await;
+    let args = ["cast", url, "-b"];
+    let blocked = tv.batt(&args);
+    let blocked = tokio::time::timeout(Duration::from_secs(3), blocked).await;
+    assert!(blocked.is_err(), "-b ended while the media played");
+    let got = tv.dmr.take();
+    assert!(got.iter().any(|(_, v)| v["type"] == "LOAD"), "{got:?}");
+    tv.batt(&["cast", url]).await.ok(&casting(url, "clip"));
     let tv = loads(&[]).await;
     let r = tv.batt(&["cast", url, "-b"]).await;
     let failed = "Error: Playback of remote file has failed.\n";
@@ -839,15 +939,18 @@ async fn standalone(dir: &Path, scenario: &str) -> (String, String, std::path::P
     (cast.to_string(), http.to_string(), log)
 }
 
-/// The log's lines once one contains `last` (the sender may be gone before it is read).
+/// The log's lines once one contains `last` (the sender may be gone before it is read). A line
+/// still being written, without its newline, is left for the next look.
 async fn logged(log: &Path, last: &str) -> Vec<Value> {
+    let mut text = String::new();
     for _ in 0..250 {
-        if std::fs::read_to_string(log).unwrap().contains(last) {
+        text = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+        text.truncate(text.rfind('\n').map_or(0, |end| end + 1));
+        if text.contains(last) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let text = std::fs::read_to_string(log).unwrap();
     assert!(text.contains(last), "{text}");
     text.lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -863,7 +966,12 @@ async fn cast_site() {
         let (cast, _, log) = standalone(tv.home.path(), scenario).await;
         let port = cast.rsplit_once(':').unwrap().1;
         let env = [("BATT_CAST_PORT", port)];
-        let r = tv.batt_with(&["cast_site", page], &env, "").await;
+        // `-` reads the URL from stdin
+        let (arg, stdin) = match scenario {
+            "idle" => (page, ""),
+            _ => ("-", "http://page.invalid/\n"),
+        };
+        let r = tv.batt_with(&["cast_site", arg], &env, stdin).await;
         r.ok(&format!("Casting {page} on \"127.0.0.1\"...\n"));
         let mut sent = logged(&log, page).await;
         sent.retain(|l| {
@@ -871,7 +979,9 @@ async fn cast_site() {
             !["CONNECT", "CLOSE", "PING", "GET_STATUS"].contains(&kind)
         });
         let shown = sent.pop().unwrap();
-        assert_eq!(shown["ns"], batt::site::DASHCAST_NS);
+        // the literal, not batt's constant: any other namespace never reaches DashCast
+        assert_eq!(shown["ns"], "urn:x-cast:com.madmod.dashcast");
+        assert_eq!(shown.get("unhandled"), None);
         let body = json!({ "url": page, "force": true, "reload": false, "reload_time": 0 });
         assert_eq!(shown["payload"], body);
         let kinds: Vec<&Value> = sent.iter().map(|l| &l["payload"]["type"]).collect();
@@ -915,6 +1025,9 @@ async fn add() {
     assert_eq!(sent[0]["mediaSessionId"], 42);
     assert!(sent[0].get("insertBefore").is_none());
     assert_eq!(sent[0]["items"][0]["media"]["contentId"], URL);
+    let piped = tv.batt_with(&["add", "-"], &[], "http://h/clip.mp4\n");
+    let piped = piped.await.ok("Adding video id \"clip\" to the queue.\n");
+    assert_eq!(piped, sent);
     let r = tv.batt(&["add", "clip.mp4"]).await;
     r.error("Local file not allowed as argument to this command");
     let tv = device(DmrState::default()).await;
@@ -939,13 +1052,18 @@ async fn add_play_next() {
 #[tokio::test]
 async fn remove() {
     let tv = queue().await;
-    let sent = tv.batt(&["remove", URL]).await;
-    let sent = sent.ok("Removing video id \"clip\" from the queue.\n");
-    let want = json!({ "type": "QUEUE_REMOVE", "mediaSessionId": 42, "itemIds": [2] });
-    assert_eq!(sent, [want]);
-    tv.batt(&["remove", "http://h/other.mp4"])
-        .await
-        .error("This url is not in the queue");
+    for (arg, stdin) in [(URL, ""), ("-", "http://h/clip.mp4\n")] {
+        let sent = tv.batt_with(&["remove", arg], &[], stdin).await;
+        let sent = sent.ok("Removing video id \"clip\" from the queue.\n");
+        let want = json!({ "type": "QUEUE_REMOVE", "mediaSessionId": 42, "itemIds": [2] });
+        assert_eq!(sent, [want], "{arg}");
+    }
+    let r = tv.batt(&["remove", "http://h/other.mp4"]).await;
+    let none = "Error: This url is not in the queue.\n";
+    assert_eq!((r.code, r.stderr.as_str()), (1, none));
+    assert_eq!(r.sent, Vec::<Value>::new());
+    let r = tv.batt(&["remove", "clip.mp4"]).await;
+    r.error("Local file not allowed as argument to this command");
 }
 
 #[tokio::test]
@@ -1139,7 +1257,39 @@ async fn info() {
     ] {
         assert!(r.stdout.lines().any(|l| l == line), "{line}: {}", r.stdout);
     }
-    assert!(!r.stdout.contains("volume_control_type"), "{}", r.stdout);
+    // catt's keys in its order, but the last, volume_control_type
+    let keys = r.stdout.lines().map(|l| l.split(": ").next().unwrap());
+    assert_eq!(
+        keys.collect::<Vec<_>>(),
+        [
+            "current_time",
+            "content_id",
+            "content_type",
+            "duration",
+            "stream_type",
+            "idle_reason",
+            "media_session_id",
+            "playback_rate",
+            "player_state",
+            "supported_media_commands",
+            "volume_level",
+            "volume_muted",
+            "media_custom_data",
+            "media_metadata",
+            "subtitle_tracks",
+            "current_subtitle_tracks",
+            "last_updated",
+            "is_active_input",
+            "is_stand_by",
+            "app_id",
+            "display_name",
+            "namespaces",
+            "session_id",
+            "transport_id",
+            "status_text",
+            "icon_url",
+        ]
+    );
     let r = tv.batt_with(&["info"], &[("BATT_CAST_PORT", "1")], "");
     r.await.error("No device found at 127.0.0.1");
 }
@@ -1158,6 +1308,13 @@ async fn info_json() {
         // catt's 27 keys but volume_control_type
         assert_eq!(v.as_object().unwrap().len(), 26);
     }
+    // nothing plays: still every key
+    let idle = device(DmrState::default()).await;
+    let r = idle.batt(&["info", "-j"]).await;
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(v["player_state"], "UNKNOWN");
+    assert_eq!(v.as_object().unwrap().len(), 26);
     // no device there
     let r = tv.batt_with(&["info", "-j"], &[("BATT_CAST_PORT", "1")], "");
     r.await.ok("{}\n");
@@ -1180,6 +1337,15 @@ fn scan() {
     let (out, end) = scan_of(false, Vec::new());
     assert_eq!(out, "Scanning Chromecasts...\n");
     assert_eq!(end.unwrap_err().to_string(), "No devices found");
+    // what a device announces: one without a name is left out; only Google's makers are known
+    let id = ("id", "0123456789abcdef0123456789abcdef");
+    let found = |txt: &[(&str, &str)]| {
+        discovery::device_from_service(&[IpAddr::from([10, 0, 0, 2])], 8009, txt)
+    };
+    assert_eq!(found(&[id, ("fn", ""), ("md", "Chromecast")]), None);
+    let speaker = found(&[id, ("fn", "Den"), ("md", "JBL Link 10")]).unwrap();
+    let maker = speaker.manufacturer.as_deref();
+    assert_eq!(maker, Some("Unknown manufacturer"));
 }
 
 #[test]
@@ -1239,17 +1405,21 @@ async fn save() {
 
 #[tokio::test]
 async fn restore() {
-    let tv = playing().await;
+    let mut now = film("PLAYING");
+    now["media"]["metadata"]["images"] = json!([{ "url": "http://h/a.jpg" }]);
+    let tv = device(dmr_state(now)).await;
     let r = tv.batt(&["restore"]).await;
     r.error("Save file in config dir has not been created");
     tv.batt(&["save"]).await;
     tv.batt(&["save", "s.json"]).await;
+    assert!(tv.read("s.json").contains("http://h/a.jpg"));
     for args in [&["restore"][..], &["restore", "s.json"]] {
         let sent = tv.batt(args).await;
         let sent = sent.ok(&format!("{FILM_STATUS}Restoring...\n"));
         assert_eq!(load(&sent)["media"]["contentId"], "http://h/a.mp4");
         assert_eq!(load(&sent)["currentTime"], 50.0);
-        assert!(load(&sent)["media"]["metadata"].get("images").is_none());
+        // the saved image is not sent
+        assert!(!load(&sent).to_string().contains("a.jpg"), "{sent:?}");
     }
     tv.write("bad.json", "{}");
     let r = tv.batt(&["restore", "bad.json"]).await;
@@ -1262,7 +1432,12 @@ async fn subs() {
     let tv = playing().await;
     let mut want = request("EDIT_TRACKS_INFO");
     want["activeTrackIds"] = json!([2]);
-    assert_eq!(tv.batt(&["subs", "2"]).await.ok(""), [want]);
+    assert_eq!(tv.batt(&["subs", "2"]).await.ok(""), [want.clone()]);
+    // together: hidden, listed, chosen
+    let mut off = want.clone();
+    off["activeTrackIds"] = json!([]);
+    let sent = tv.batt(&["subs", "2", "-l", "-n"]).await;
+    assert_eq!(sent.ok("2\tEnglish\n"), [off, want]);
     let hint = "Try 'batt subs --help' for help.\n";
     tv.batt(&["subs"]).await.ok(hint);
     usage_error("subs", &["x"]);
@@ -1341,42 +1516,52 @@ async fn del_alias() {
     assert!(!tv.read("catt/catt.cfg").contains("den"));
     let r = tv.batt(&["del_alias"]).await;
     r.error("No alias exists for \"127.0.0.1\", so none deleted");
+    tv.run(&["del_alias"], &[], "").await.error(NO_DEVICE);
 }
 
 // Differences that no one flag has
 
-#[test]
-fn non_utf8_arguments() {
-    let run = |args: &[&[u8]]| {
-        let home = tempfile::tempdir().unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_batt"))
-            .args(["-d", "127.0.0.1"])
-            .args(args.iter().map(|a| std::ffi::OsStr::from_bytes(a)))
-            .env("XDG_CONFIG_HOME", home.path())
-            .env("HOME", home.path())
-            .output()
-            .unwrap();
-        out.status.code().unwrap()
+#[tokio::test]
+async fn non_utf8_arguments() {
+    let tv = loads(&["PLAYING", "IDLE"]).await;
+    let run = async |args: &[&[u8]]| {
+        let mut all = vec![OsStr::new("-d"), OsStr::new("127.0.0.1")];
+        all.extend(args.iter().map(|a| OsStr::from_bytes(a)));
+        tv.run(&all, &[], "").await
     };
-    // text: a usage error; a file name: taken as it is (here it does not exist)
-    assert_eq!(run(&[b"set_alias", b"caf\xe9"]), 2);
-    assert_eq!(run(&[b"cast", b"http://h/a.mp4", b"-l", b"caf\xe9"]), 2);
-    assert_eq!(run(&[b"cast", b"caf\xe9.mkv"]), 1);
+    // text: a usage error
+    let text: [&[&[u8]]; 6] = [
+        &[b"set_alias", b"caf\xe9"],
+        &[b"cast", b"http://h/a.mp4", b"-l", b"caf\xe9"],
+        &[b"cast_site", b"http://h/caf\xe9"],
+        &[b"add", b"http://h/caf\xe9"],
+        &[b"remove", b"http://h/caf\xe9"],
+        &[b"-d", b"caf\xe9", b"pause"],
+    ];
+    for args in text {
+        let r = run(args).await;
+        assert_eq!((r.code, r.stdout.as_str()), (2, ""), "{args:?}");
+        assert!(r.stderr.starts_with("error: "), "{args:?}: {}", r.stderr);
+    }
+    // file names: taken as they are, so found
+    let file = |name: &[u8]| tv.home.path().join(OsStr::from_bytes(name));
+    std::fs::write(file(b"caf\xe9.mp4"), "film").unwrap();
+    std::fs::write(file(b"caf\xe9.vtt"), "WEBVTT\n").unwrap();
+    let r = run(&[b"cast", b"caf\xe9.mp4", b"-s", b"caf\xe9.vtt"]).await;
+    let sent = r.ok(&SERVED.replace("clip", "caf\u{fffd}"));
+    assert_eq!(load(&sent)["activeTrackIds"], json!([1]));
+    assert_eq!(tv.dmr.state().fetched[0], Some((200, b"film".to_vec())));
 }
 
 #[tokio::test]
 async fn ip_device_name() {
-    // the fake has a name on its setup API; batt does not ask, and prints and saves the address
+    // batt prints and saves the address. (That it asks no setup API cannot be seen here, the port
+    // being fixed; tools/catt-diff's fake has a name to give there, and lists what batt prints.)
     let tv = playing().await;
-    let (cast, http, _) = standalone(tv.home.path(), "playing").await;
-    let info = http::request("GET", &format!("http://{http}/setup/eureka_info"), "").await;
-    let info: Value = serde_json::from_slice(&info.unwrap().body).unwrap();
-    assert_eq!(info["name"], "Fake TV");
-    let env = [("BATT_CAST_PORT", cast.rsplit_once(':').unwrap().1)];
-    let r = tv.batt_with(&["cast", URL], &env, "").await;
-    r.ok(&casting(URL, "clip"));
-    let r = tv.batt_with(&["save"], &env, "").await;
-    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    tv.batt(&["cast", URL]).await.ok(&casting(URL, "clip"));
+    tv.batt(&["save"])
+        .await
+        .ok(&format!("{FILM_STATUS}Saving...\n"));
     assert!(tv.read("catt/state.json").starts_with("{\"127.0.0.1\":"));
 }
 
@@ -1446,7 +1631,9 @@ async fn webp_type() {
 async fn direct_url_title() {
     let tv = playing().await;
     let url = "http://h/my%20clip.mp4";
-    tv.batt(&["cast", url]).await.ok(&casting(url, "my%20clip"));
+    let sent = tv.batt(&["cast", url]).await;
+    let sent = sent.ok(&casting(url, "my%20clip"));
+    assert_eq!(load(&sent)["media"]["metadata"]["title"], "my%20clip");
 }
 
 #[tokio::test]
@@ -1543,17 +1730,23 @@ async fn standalone_fake_speaks_both_protocols() {
     assert_eq!(unknown[0]["ns"], "urn:x-cast:nosuch");
 
     // every scenario, a wrong one, a taken port, an address on the network
-    for (scenario, apps) in [
-        ("playing", DMR),
-        ("paused", DMR),
-        ("live", DMR),
-        ("dashcast", "84912283"),
+    for (scenario, app, state) in [
+        ("playing", DMR, Some(("PLAYING", Some(3600.5)))),
+        ("paused", DMR, Some(("PAUSED", Some(3600.5)))),
+        ("live", DMR, Some(("PLAYING", None))),
+        ("dashcast", "84912283", None),
     ] {
         let (cast, _, _) = standalone(dir.path(), scenario).await;
         let client = CastClient::connect(&cast, Duration::from_secs(5))
             .await
             .unwrap();
-        assert_eq!(client.status().await.unwrap()[0].app_id, apps, "{scenario}");
+        let running = &client.status().await.unwrap()[0];
+        assert_eq!(running.app_id, app, "{scenario}");
+        if let Some((state, duration)) = state {
+            let media = client.media_status(running).await.unwrap().unwrap();
+            let got = (media.player_state.as_str(), media.duration);
+            assert_eq!(got, (state, duration), "{scenario}");
+        }
     }
     let fails = |address: [u8; 4], cast_port: u16, scenario: &str| {
         let config = tv::Config {

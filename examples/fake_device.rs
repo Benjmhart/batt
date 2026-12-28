@@ -12,7 +12,7 @@
 //! is one JSON line in the log, in order, `unhandled: true` when the fake does not know it.
 //! `--normalize` replaces request, session and transport ids by `<n>`, `<sid>` and `<tid>`. A
 //! `LOAD` is answered `PLAYING`; then, as a device does, the fake GETs the content and the
-//! text tracks (loopback URLs only), one `fetch` line each. `--play-for` ends the media that long
+//! text tracks (loopback URLs only), one `fetch` line each; `/refused.mp4` gets `LOAD_FAILED`. `--play-for` ends the media that long
 //! after those fetches. Positions do not move, so two runs give the same output.
 //!
 //! The listener is its own, not `tests/support`'s: that one binds an ephemeral port on 127.0.0.1,
@@ -42,6 +42,8 @@ const NS_DASHCAST: &str = "urn:x-cast:com.madmod.dashcast";
 /// The name the setup API gives; catt prints it, also for `-d <address>`.
 const NAME: &str = "Fake TV";
 const UDN: &str = "0f5a1c1e-0000-4000-8000-00000000fa4e";
+/// A `LOAD` of this file is refused with `LOAD_FAILED`.
+const REFUSED: &str = "/refused.mp4";
 /// How long an HTTP peer has to send a request or answer a fetch.
 const HTTP_WAIT: Duration = Duration::from_secs(5);
 
@@ -127,7 +129,11 @@ impl Tv {
             "playing" | "paused" => {
                 tv.start_app(DMR);
                 let media = film(&scenario.to_uppercase());
-                tv.queue = vec![json!({ "itemId": 1, "media": media["media"] })];
+                let next = json!({ "contentId": "http://films.invalid/next.mp4" });
+                tv.queue = vec![
+                    json!({ "itemId": 1, "media": media["media"] }),
+                    json!({ "itemId": 2, "media": next }),
+                ];
                 tv.media = Some(media);
             }
             "live" => {
@@ -253,6 +259,11 @@ impl Tv {
             }
             "EDIT_TRACKS_INFO" => set("activeTrackIds", v["activeTrackIds"].clone()),
             "STOP" => self.media = None,
+            "LOAD" if (v["media"]["contentId"].as_str()).is_some_and(|u| u.ends_with(REFUSED)) => {
+                let reply = json!({ "type": "LOAD_FAILED", "requestId": id, "itemId": 1,
+                    "detailedErrorCode": 104 });
+                return (Some(reply), then);
+            }
             "LOAD" => {
                 let mut media = v["media"].clone();
                 if media["streamType"] != "LIVE" && media["duration"].is_null() {
@@ -317,7 +328,9 @@ impl Device {
         }
         let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(file) = log.as_mut() {
-            if let Err(e) = writeln!(file, "{line}") {
+            // one write a line: `writeln!` would make one per JSON token, and a reader (or a kill)
+            // could come between them
+            if let Err(e) = file.write_all(format!("{line}\n").as_bytes()) {
                 eprintln!("fake_device: the log cannot be written: {e}");
             }
         }
@@ -458,8 +471,11 @@ fn page(path: &str) -> Option<(&'static str, String)> {
                 "capabilities": { "display_supported": true, "multizone_supported": true } } });
             ("application/json", info.to_string())
         }
-        "/clip.mp4" => ("video/mp4", "not really a film".into()),
+        "/clip.mp4" | "/next.mp4" | "/my%20clip.mp4" | REFUSED => {
+            ("video/mp4", "not really a film".into())
+        }
         "/photo.png" => ("image/png", "not really a photo".into()),
+        "/photo.webp" => ("image/webp", "not really a photo".into()),
         "/sub.vtt" => (
             "text/vtt",
             "WEBVTT\n\n00:01.000 --> 00:02.000\nhello\n".into(),
@@ -470,6 +486,16 @@ fn page(path: &str) -> Option<(&'static str, String)> {
             "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Feed</title><item>\
              <title>Clip</title><link>/clip.mp4</link>\
              <enclosure url=\"http://HOST/clip.mp4\" type=\"video/mp4\"/></item></channel></rss>"
+                .into(),
+        ),
+        // two entries, so that `-y playlist_items=2` shows
+        "/two.xml" => (
+            "application/rss+xml",
+            "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Two</title><item>\
+             <title>Clip</title><link>/clip.mp4</link>\
+             <enclosure url=\"http://HOST/clip.mp4\" type=\"video/mp4\"/></item><item>\
+             <title>Next</title><link>/next.mp4</link>\
+             <enclosure url=\"http://HOST/next.mp4\" type=\"video/mp4\"/></item></channel></rss>"
                 .into(),
         ),
         _ => return None,

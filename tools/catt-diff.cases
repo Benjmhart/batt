@@ -3,6 +3,10 @@
 # The id is the row's test in docs/catt-compat.md, plus `.variant`. Commands are separated by
 # ` && `, take no quotes, and get `-d 127.0.0.2` in front. `@` is the fake's HTTP server. The
 # folder holds film.mp4 with film.srt, bare.mp4 and photo.png. `--play-for MS` ends the media.
+#
+# No case can show what `cast -n` changes (that needs a site whose page names a video and a playlist)
+# or which entry `cast -r` takes: tests/compat.rs does. No case for `image_never_fetched` (catt
+# never ends) and `restore_other_app` (catt would reach YouTube).
 cast|idle|||cast @/clip.mp4
 cast.running|playing|||cast @/clip.mp4
 cast.stdin|idle||http://127.0.0.2:8008/clip.mp4\n|cast -
@@ -22,7 +26,8 @@ cast_force_default|idle|||cast -f @/clip.mp4
 cast_random_play|idle|||cast -r @/feed.xml
 cast_no_subs|idle|--play-for 1500||cast --no-subs film.mp4
 cast_no_playlist|idle|||cast -n @/clip.mp4
-cast_ytdl_option|idle|||cast -y format=best @/clip.mp4
+cast_ytdl_option|idle|||cast -y playlist_items=2 @/two.xml
+cast_ytdl_option.direct|idle|||cast -y format=best @/clip.mp4
 cast_seek_to|idle|||cast -t 1:30 @/clip.mp4
 cast_title|idle|||cast -l Title @/clip.mp4
 cast_volume|idle|||cast -v 40 @/clip.mp4
@@ -87,3 +92,6 @@ set_alias|playing|||set_alias Den
 set_alias.again|playing|||set_alias Den && set_alias Sofa
 del_alias|playing|||set_alias Den && del_alias
 del_alias.none|playing|||del_alias
+load_failed|idle|||cast @/refused.mp4
+webp_type|idle|||cast @/photo.webp
+direct_url_title|idle|||cast @/my%20clip.mp4

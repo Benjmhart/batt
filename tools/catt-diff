@@ -8,12 +8,12 @@
 #
 #   tools/catt-diff               every case in tools/catt-diff.cases
 #   tools/catt-diff ID...         these cases only
-#   tools/catt-diff --self-check  only `catt -d 127.0.0.2 info -j`, which must exit 0
+#   tools/catt-diff --self-check  only `catt -d 127.0.0.2 info -j`: exit 0 and the fake's status
 #
 # A difference passes only when tools/catt-diff.expected lists that very line for that case;
 # a listed line that no longer appears fails too. Exit 0: as expected. 1: not. 2: cannot run.
 # Every command names the fake's address with -d, so neither tool ever scans the network, and both
-# get a temporary XDG_CONFIG_HOME. BATT= and FAKE_DEVICE= name built binaries (else cargo builds).
+# get a temporary XDG_CONFIG_HOME (Linux only: macOS ignores it). BATT= and FAKE_DEVICE= name built binaries (else cargo builds).
 
 set -u
 
@@ -23,6 +23,9 @@ die() {
 }
 
 [ "${CI:-}" != true ] || die "manual only, not for CI"
+# on macOS both tools would write the user's own ~/Library/Application Support/catt
+[ "$(uname)" = Linux ] || die "Linux only"
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY # the fake is on loopback
 
 here=$(cd "$(dirname "$0")" && pwd) || exit 2
 if command -v uvx >/dev/null; then
@@ -37,6 +40,7 @@ address=127.0.0.2
 limit=40 # seconds for one command
 tmp=$(mktemp -d) || exit 2
 fake_pid=
+tool_pid=
 
 stop_fake() {
     [ -n "$fake_pid" ] || return 0
@@ -44,13 +48,20 @@ stop_fake() {
     wait "$fake_pid" 2>/dev/null
     fake_pid=
 }
-trap 'stop_fake; rm -rf "$tmp"' EXIT
+stop_tool() {
+    [ -n "$tool_pid" ] || return 0
+    kill "$tool_pid" 2>/dev/null # `timeout`, which passes it on
+    wait "$tool_pid" 2>/dev/null
+    tool_pid=
+}
+trap 'stop_tool; stop_fake; rm -rf "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 if [ -z "${BATT:-}" ] || [ -z "${FAKE_DEVICE:-}" ]; then
-    (cd "$here/.." && cargo build --quiet --bin batt --example fake_device) || die "the build failed"
-    target=${CARGO_TARGET_DIR:-$here/../target}
+    target=$here/../target
+    (cd "$here/.." && cargo build --quiet --target-dir target --bin batt --example fake_device) ||
+        die "the build failed"
     BATT=${BATT:-$target/debug/batt}
     FAKE_DEVICE=${FAKE_DEVICE:-$target/debug/examples/fake_device}
 fi
@@ -98,10 +109,15 @@ transcript() {
         step=${steps%% && *}
         [ "$step" = "$steps" ] && steps='' || steps=${steps#* && }
         read -ra args <<<"${step//@/http://$address:8008}"
-        (cd "$work" && printf '%b' "$stdin" |
-            TMPDIR=$work XDG_CONFIG_HOME=$work/config timeout -k 5 "$limit" "$@" -d "$address" "${args[@]}" \
-                >"$tmp/out" 2>"$tmp/err")
+        printf '%b' "$stdin" >"$tmp/stdin"
+        # in the background, so that Ctrl-C ends it at once: bash runs a trap only between commands
+        (cd "$work" && exec env TMPDIR="$work" XDG_CONFIG_HOME="$work/config" \
+            timeout -k 5 "$limit" "$@" -d "$address" "${args[@]}" \
+            <"$tmp/stdin" >"$tmp/out" 2>"$tmp/err") &
+        tool_pid=$!
+        wait "$tool_pid"
         code=$?
+        tool_pid=
         [ "$code" -ne 124 ] && [ "$code" -ne 137 ] || timed_out=1
         {
             echo "exit $code"
@@ -129,15 +145,19 @@ transcript() {
 }
 
 # The first run may download catt.
-echo "$("${catt[@]}" --version) against $("$BATT" --version)"
+version=$(timeout 300 "${catt[@]}" --version) || die "catt does not run"
+[[ $version == "catt v0.13.3,"* ]] || die "needs catt 0.13.3, this is $version"
+echo "$version against $("$BATT" --version)"
 
 if [ "${1:-}" = --self-check ]; then
-    if ! transcript catt playing '' '' 'info -j' "${catt[@]}" || ! grep -qx 'exit 0' "$tmp/catt"; then
+    # with no device it prints `{}` and exits 0 too: only the fake can say what plays
+    if ! transcript catt playing '' '' 'info -j' "${catt[@]}" || ! grep -qx 'exit 0' "$tmp/catt" ||
+        ! grep -q '^stdout: *"player_state": "PLAYING"' "$tmp/catt"; then
         cat "$tmp/catt"
         echo "self-check FAILED: catt does not accept the fake device"
         exit 1
     fi
-    echo "self-check ok: catt -d $address info -j exits 0"
+    echo "self-check ok: catt -d $address info -j exits 0 and prints the fake's status"
     exit 0
 fi
 
@@ -176,6 +196,6 @@ while IFS='|' read -r -u 3 id scenario options stdin steps; do
     fi
 done 3<"$here/catt-diff.cases"
 
-[ "$ran" -gt 0 ] || die "no such case"
+[ $# -eq 0 ] || [ "$ran" -eq $# ] || die "$ran of the $# cases named exist"
 echo "$ran cases, $differing with a difference ($lines expected lines), $failed failed"
 [ "$failed" -eq 0 ]

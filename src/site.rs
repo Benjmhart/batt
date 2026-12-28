@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 /// The DashCast app ID: the only non-DMR app batt drives.
 pub const DASHCAST_APP: &str = "84912283";
 /// DashCast's JSON namespace for the load message.
-pub const DASHCAST_NS: &str = "urn:x-cast:es.offd.dashcast";
+pub const DASHCAST_NS: &str = "urn:x-cast:com.madmod.dashcast";
 /// catt's `WAIT_TIMEOUT` (catt/controllers.py:33): the default wait for DashCast to become
 /// ready, also named in the timeout message.
 /// ponytail: 30 s, fixed to match catt; tests inject a shorter wait so they do not take 30 s.

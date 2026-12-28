@@ -10,7 +10,11 @@ use a pretend device, which cannot show picture, sound or subtitles.
   `OPS_REHEARSE=1 tools/hw-check` (every row but `scan`, against the pretend device on `127.0.0.2`). That device's
   films do not end, so what follows a film (`add`, `add_play_next`, `remove`, `clear`) is measured on the TV only.
 - **Local files:** the TV fetches the film of `cast_subtitles`, `subs`, `subs_off` and `subs_list` from the computer
-  that runs batt, on a port the system picks. A firewall there has to let the TV in.
+  that runs batt, on a port the system picks. For these rows on Den TV 2 the script asks for sudo at its start and adds
+  one rule to the running firewall (nftables, table `inet hostfw`, chain `input`): TCP from `192.168.1.68` only, with the
+  comment `batt-hw-check`. A root helper (`systemctl status 'batt-hw-check-*'`) removes it when the script ends, also
+  after Ctrl-C, a closed window or `kill -9`; a reboot clears it too. If it could not be removed, the script says so
+  with the command to do it. On another TV (`--device`) the firewall is left alone.
 - **The films** come from archive.org and blender.org: without them no row is run.
 - **The run:** `tools/hw-check`; one row again: `tools/hw-check --only ROW`. It prints the results table for this page
   at its end, also after Ctrl-C, and in its log.

@@ -111,8 +111,9 @@ async fn serve_success(mut conn: FakeConn, url: &str) -> FakeConn {
         &status_reply(&json!(0), &[dash_app("Application ready")]),
     )
     .await;
-    // the load message on DashCast's namespace, to its transport
-    let (m, v) = conn.recv_on(DASHCAST_NS).await;
+    // the load message on DashCast's namespace, to its transport. The namespace is written out:
+    // the constant would agree with itself, right or wrong.
+    let (m, v) = conn.recv_on("urn:x-cast:com.madmod.dashcast").await;
     assert_eq!(m.destination_id, DASHCAST_TRANSPORT);
     assert_eq!(
         v,

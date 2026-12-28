@@ -1,0 +1,967 @@
+#!/usr/bin/env bash
+# Tries batt on Den TV 2 (192.168.1.68) while you watch it, about 30 minutes. Before each command it says what to look
+# or listen for, then you answer with one key: p pass, f fail, s skip, r run it again. A failed row does not stop the
+# rest. Ctrl-C stops: the answers so far are in the log. At the end playback is stopped, and the volume is put back.
+# Why: the pretend TV of batt's tests cannot show picture, sound or subtitles. Your answers decide if batt can replace
+# catt. It never touches another TV, least of all the Master bedroom TV, and leaves your catt/batt config alone.
+# NEEDS-BEN: sit at Den TV 2 with its remote; the TV is on and nobody else uses it.
+
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Options:
+#   --only ROW      this row only (repeatable), e.g. after a fix; --dry-run lists the rows
+#   --dry-run       print every command, run none
+#   --batt PATH     the batt to test (default target/release/batt: cargo build --release --bin batt)
+#   --device ADDR   another TV, by IP address. It has to tell its name, which may not have "Master" in it, and you type
+#                   the address again
+#   --self-check    test this script's own rules, without a TV
+#
+# OPS_REHEARSE=1 runs every row on examples/fake_device.rs (127.0.0.2, built next to batt: cargo build --release
+# --bin batt --example fake_device) and refuses any address that is not loopback. Without a terminal it answers `pass`
+# itself. On a loopback address `scan` is never run: it would search the real network.
+# A row is named by its test in docs/catt-compat.md, but `cast_from_youtube` (its row is `cast`).
+# $OPS/<host>-batt-hw-check-<date>.sh is a link to this file, for the `ops` menu; the log has the same name.
+
+# shellcheck disable=SC2015,SC2016,SC2030,SC2031,SC2329 # --self-check: stand-ins in subshells
+set -u
+# shellcheck source=/dev/null
+. ~/.local/lib/ops.sh || exit 2
+
+den=192.168.1.68
+master=192.168.1.69 # the Master bedroom TV; refused by its name too, should its address change
+rows=(cast cast_seek_to cast_title cast_volume pause play play_toggle seek rewind ffwd skip
+    volume volumeup volumedown volumemute status info info_json save restore
+    cast_subtitles subs_off subs_list subs cast_ytdlp_urls add add_play_next remove clear
+    cast_site stop stop_force cast_from_youtube scan)
+
+# --- the rules, tested by --self-check ---------------------------------------------------------------------------
+
+# A plain IPv4 address. Anything else (also 192.168.1.068) batt would take as a name and look for on the network.
+is_address() {
+    local n='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    [[ $1 =~ ^$n\.$n\.$n\.$n$ ]]
+}
+is_loopback() { is_address "$1" && [[ $1 == 127.* ]]; }
+
+# judge KEY PROBLEM UNREADY: the row's result. What the script measured (exit code, timeout, position, volume) is never
+# overruled. But UNREADY, a problem before the row's own command, says nothing about that command: it can be skipped.
+judge() {
+    case $1 in
+    p) if [[ -z $2$3 ]]; then echo pass; else echo fail; fi ;;
+    s) if [[ -z $2 ]]; then echo skip; else echo fail; fi ;;
+    *) echo fail ;;
+    esac
+}
+
+# may_use NAME: stops at the Master bedroom TV, whatever its address is, and at another TV that does not tell its name.
+may_use() {
+    [[ $dev != "$master" && ${1,,} != *master* ]] || fail "$dev calls itself \"$1\": the Master bedroom TV is never a target"
+    [[ -n $1 || $dev == "$den" ]] || fail "$dev does not tell its name: it could be the Master bedroom TV"
+}
+
+# --- arguments ---------------------------------------------------------------------------------------------------
+
+repo=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd) || exit 2
+rehearse='' dry='' check='' only=() dev='' batt=''
+[[ ${OPS_REHEARSE:-} == 1 ]] && rehearse=1
+while (($#)); do
+    case $1 in
+    --only | --batt | --device) [[ -n ${2:-} ]] || fail "$1 needs a value" ;;&
+    --only) [[ " ${rows[*]} " == *" $2 "* ]] || fail "no row $2: --dry-run lists them"; only+=("$2"); shift ;;
+    --batt) batt=$2; shift ;;
+    --device) dev=$2; shift ;;
+    --dry-run) dry=1 ;;
+    --self-check) check=1 ;;
+    -h | --help) sed -n '2,/^$/s/^# \?//p; /^# Options/,/^$/s/^# \?//p' "$0"; exit ;;
+    *) fail "unknown option $1 (--help)" ;;
+    esac
+    shift
+done
+[[ -n $dev ]] || { if [[ -n $rehearse ]]; then dev=127.0.0.2; else dev=$den; fi; }
+is_address "$dev" || fail "--device takes an IP address, not '$dev': a name would mean a search of the network"
+[[ $dev != "$master" ]] || fail "$dev is the Master bedroom TV: never a target"
+[[ -z $rehearse ]] || is_loopback "$dev" || fail "a rehearsal never touches a real TV ($dev)"
+case $dev in
+"$den") name="Den TV 2, a Google TV Streamer" ;;
+127.*) name="a pretend TV on this computer" ;;
+*) name="NOT Den TV 2" ;;
+esac
+# a row's files on the TV's side: real films, or the pretend TV's own
+film=https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4 # 9:56
+second=https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4
+third=https://download.blender.org/durian/trailer/sintel_trailer-720p.mp4
+youtube='https://www.youtube.com/watch?v=aqz-KE-bpKQ'
+limit=60 patience=15 lead=3 # seconds: for a command, for the TV to follow, to look up at the TV
+if is_loopback "$dev"; then
+    at=http://$dev:8008
+    film=$at/clip.mp4 second=$at/next.mp4 third=$at/my%20clip.mp4 youtube=$at/feed.xml patience=3 lead=0
+fi
+
+# --- talking to the TV -------------------------------------------------------------------------------------------
+
+problem='' unready='' tried='' codes='' said='' timing='' unasked='' serving='' fake='' tmp='' volume='' muted='' before='' results=() done_rows=()
+xdg=${XDG_CONFIG_HOME:-}
+
+trouble() { problem+="${problem:+; }$*"; printf '%s!!   %s%s\n' "$_Y" "$*" "$_0"; }
+
+show() { printf '     $ batt%s\n' "$(printf ' %q' "$@")"; }
+
+# batt ARG...: shows the command, runs it, shows (and keeps in $said) what it prints.
+batt() {
+    local code
+    show "$@"
+    [[ -z $dry ]] || return 0
+    # --foreground: Ctrl-C reaches batt too. A file, not a pipe: a yt-dlp left behind would keep the pipe open, and
+    # the script waiting past the limit.
+    timeout --foreground -k 5 "$limit" "$batt" "$@" >"$tmp/said" 2>&1 </dev/null
+    code=$?
+    said=$(<"$tmp/said")
+    [[ -z $said ]] || sed 's/^/     | /' <<<"$said"
+    return $code
+}
+
+# prep ARG...: a command that gets the TV ready for the row.
+prep() { batt -d "$dev" "$@" || trouble "batt $1 ended with exit code $?"; }
+
+# try ARG...: the row's own command. A problem before the first one is a problem of getting ready.
+try() {
+    local code
+    [[ -n $tried ]] || unready+=$problem problem='' tried=1
+    if [[ $1 == scan ]]; then
+        if is_loopback "$dev"; then
+            show scan
+            unasked="not run on a pretend TV: it would search the real network"
+            return
+        fi
+    else
+        set -- -d "$dev" "$@"
+    fi
+    batt "$@"
+    code=$?
+    codes+="${codes:+, }$code"
+    case $code in
+    0) ;;
+    124 | 137) trouble "batt was not done after $limit s" ;;
+    *) trouble "batt ended with exit code $code" ;;
+    esac
+}
+
+info() { timeout --foreground -k 5 20 "$batt" -d "$dev" info -j 2>/dev/null </dev/null; }
+
+# holds JSON FILTER: `info -j` prints `{}` when no TV answers; that never holds.
+holds() { jq -e "has(\"volume_level\") and ($2)" <<<"$1" >/dev/null 2>&1; }
+
+# see WHAT FILTER: waits until the TV itself reports it; fails if it does not. A film served from here that has ended
+# ends the wait too.
+see() {
+    [[ -z $dry ]] || return 0
+    local state start=$SECONDS good=''
+    while :; do
+        state=$(info)
+        holds "$state" "$2" && good=1 && break
+        ((SECONDS - start < patience)) || break
+        [[ -z $serving ]] || kill -0 "$serving" 2>/dev/null || break
+        bar $((SECONDS - start)) $((patience + 1)) "waiting for the TV: $1"
+        sleep 1
+    done
+    bar_clear
+    note "the TV says: $(jq -r 'if has("volume_level") then "\(.player_state) at \(.current_time // 0 | floor) s of \(.media_metadata.title // "nothing"), volume \(.volume_level * 100 | round)\(if .volume_muted then " (muted)" else "" end), app \(.display_name)" else "nothing" end' <<<"$state" 2>/dev/null)"
+    [[ -n $good ]] || { trouble "the TV does not report: $1"; return 1; }
+}
+# see_next WHAT FILTER: see, for what comes after the film's last 5 seconds.
+see_next() {
+    if [[ -z $dry ]] && is_loopback "$dev"; then
+        note "not checked: a pretend TV's film does not end ($1)"
+    else
+        patience=30 see "$@"
+    fi
+}
+# no_next: the film ends, and nothing starts for 15 s: between two films a TV is idle for a moment.
+no_next() {
+    see_next "the film ends" "$over" || return
+    [[ -z $dry ]] && ! is_loopback "$dev" || return 0
+    local start=$SECONDS
+    while ((SECONDS - start < 15)); do
+        if holds "$(info)" "$over | not"; then
+            bar_clear
+            trouble "a second film starts"
+            return
+        fi
+        bar $((SECONDS - start)) 16 "does a second film start?"
+        sleep 1
+    done
+    bar_clear
+}
+# starts WHAT FILTER: see, for a film that has to come from its site first.
+starts() {
+    patience=$limit see "$@" && return
+    reachable "$film" || trouble "and its site does not answer this computer: the network, not batt"
+    return 1
+}
+reachable() { curl -fsIL -m 20 -o /dev/null "$1"; }
+# sound_on: a TV that is silent, also after a failed row, would hide a missing sound.
+sound_on() {
+    [[ -z $dry ]] && holds "$(info)" .volume_muted || return 0
+    batt -d "$dev" volumemute false
+    holds "$(info)" .volume_muted || return 0
+    key x "👉 The TV is still muted. Unmute it with its remote, then press any key:"
+    echo
+}
+
+says() { [[ -n $dry ]] || grep -qE -- "$1" <<<"$said" || trouble "batt's output does not have: $1"; }
+
+look() {
+    printf '%s👀 %s%s\n' "$_B" "$*" "$_0"
+    [[ -n $dry ]] || sleep "$lead"
+}
+
+playing='.player_state == "PLAYING"'
+between() { echo "$playing and .current_time >= $1 and .current_time <= $2"; }
+over='.player_state | IN("IDLE", "UNKNOWN")'
+level() { echo "(.volume_level * 100 - $1 | fabs) <= 4"; } # a TV may have only 15 steps
+
+lasts='.current_time < (.duration // 0) - 60' # not about to end under the next row
+# film: the film is playing. fresh: from its start, with nothing else in the queue.
+film_plays="$playing and .content_id == \"$film\""
+film() { [[ -n $dry ]] || holds "$(info)" "$film_plays and $lasts" || fresh; }
+fresh() {
+    prep cast "$film"
+    starts "the film plays" "$film_plays"
+}
+# go_to TIME SECONDS: the film goes on from there, before the row's own command.
+go_to() {
+    film
+    prep seek "$1"
+    see "it plays from about $1" "$(between $(($2 - 2)) $(($2 + 40)))"
+}
+# at_two: the film plays from 2:00 at volume 30, for the rows whose text has both.
+at_two() {
+    go_to 2:00 120
+    prep volume 30
+    see "volume 30" "$(level 30)"
+}
+
+# local_film: a film made here, with subtitles in a file next to it. batt serves it to the TV until it ends, so it
+# runs beside the script.
+local_film() {
+    local path=$tmp/film.mp4 i
+    if [[ -n $dry ]]; then show -d "$dev" cast film.mp4; return; fi
+    [[ -n $serving ]] && kill -0 "$serving" 2>/dev/null && holds "$(info)" ".media_metadata.title == \"film\" and $playing and $lasts" && return
+    stop_serving
+    if [[ ! -e $path ]]; then
+        if command -v ffmpeg >/dev/null; then
+            note "making a 5-minute test film..."
+            timeout --foreground 120 ffmpeg -v error -f lavfi -i testsrc=size=640x360:rate=10 -f lavfi -i sine=frequency=440:beep_factor=4 \
+                -t 300 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -movflags +faststart -y "$path" </dev/null ||
+                { rm -f "$path"; trouble "ffmpeg could not make the test film"; return; }
+        else
+            typed "No ffmpeg here. Path of an MP4 file to use:"
+            [[ -f $REPLY ]] || { trouble "no test film"; return; }
+            ln -s "$(realpath "$REPLY")" "$path"
+        fi
+        for ((i = 0; i < 100; i++)); do
+            printf '%d\n00:%02d:%02d,000 --> 00:%02d:%02d,900\nbatt subtitle %d\n\n' $((i + 1)) \
+                $((i * 3 / 60)) $((i * 3 % 60)) $(((i * 3 + 2) / 60)) $(((i * 3 + 2) % 60)) $((i + 1))
+        done >"$tmp/film.srt"
+    fi
+    prep stop # or the film before this one, still on the TV, would pass for it
+    show -d "$dev" cast "$path"
+    timeout -k 5 900 "$batt" -d "$dev" cast "$path" >"$tmp/serving" 2>&1 </dev/null 9>&- &
+    serving=$!
+    patience=$limit see "the local film plays" '.media_metadata.title == "film" and '"$playing"
+    sed 's/^/     | /' "$tmp/serving"
+    served
+    [[ -z $problem ]] || trouble "the TV fetches this film from $(uname -n): a firewall there that keeps the TV out looks like this"
+}
+# served: notices that the batt that serves the film has ended, by itself.
+served() {
+    local code
+    [[ -n $serving ]] && ! kill -0 "$serving" 2>/dev/null || return 0
+    wait "$serving"
+    code=$?
+    serving='' codes+="${codes:+, }$code (the local film)"
+    ((code == 0)) || trouble "batt stopped serving the film, exit code $code"
+}
+stop_serving() {
+    [[ -n $serving ]] || return 0
+    kill "$serving" 2>/dev/null
+    wait "$serving" 2>/dev/null
+    serving=
+}
+
+ms() { echo $((${EPOCHREALTIME//[.,]/} / 1000)); }
+
+# --- the rows ----------------------------------------------------------------------------------------------------
+
+run_row() {
+    local start=''
+    [[ $1 == cast_subtitles || $1 == subs* ]] || stop_serving
+    sound_on
+    case $1 in
+    cast)
+        prep stop
+        look "Big Buck Bunny starts from the beginning, with picture and sound."
+        try cast "$film"
+        starts "it plays" "$film_plays"
+        ;;
+    cast_seek_to)
+        prep stop
+        look "The film starts at 1:01, not at its beginning."
+        try cast "$film" -t 1:01
+        starts "it plays from about 1:01" "$(between 59 100)"
+        ;;
+    cast_title)
+        prep stop
+        look "The title 'batt hardware check' shows while the film starts."
+        try cast "$film" -l 'batt hardware check'
+        starts "that title" '.media_metadata.title == "batt hardware check"'
+        ;;
+    cast_volume)
+        prep stop
+        prep volume 15
+        see "volume 15" "$(level 15)"
+        look "The film starts, and the volume goes up to 30."
+        try cast "$film" -v 30
+        starts "it plays at volume 30" "$film_plays and $(level 30)"
+        ;;
+    pause)
+        film
+        look "The film pauses."
+        try pause
+        see "it is paused" '.player_state == "PAUSED"'
+        ;;
+    play)
+        film
+        prep pause
+        look "The film is paused now, and goes on."
+        try play
+        see "it plays" "$playing"
+        ;;
+    play_toggle)
+        film
+        look "The film pauses, and goes on a few seconds later."
+        try play_toggle
+        see "it is paused" '.player_state == "PAUSED"'
+        [[ -n $dry ]] || sleep "$lead"
+        try play_toggle
+        see "it plays" "$playing"
+        ;;
+    seek)
+        go_to 2:00 120 # also when it runs again
+        look "The film jumps to 6:33."
+        try seek 6:33
+        see "it plays from about 6:33" "$(between 391 430)"
+        ;;
+    rewind)
+        go_to 5:00 300
+        look "The film jumps back 30 seconds, to about 4:30."
+        try rewind 30
+        see "it plays from about 4:30" "$(between 265 297)"
+        ;;
+    ffwd)
+        go_to 5:00 300
+        look "The film jumps ahead 30 seconds, to about 5:30."
+        try ffwd 30
+        see "it plays from about 5:30" "$(between 328 375)"
+        ;;
+    skip)
+        film
+        look "The film jumps to its last 5 seconds, and ends."
+        try skip
+        see "the film is at its end" ".idle_reason == \"FINISHED\" or .current_time >= (.duration // 1e9) - 6"
+        ;;
+    volume)
+        film
+        prep volume 15
+        see "volume 15" "$(level 15)"
+        look "The sound gets louder: volume 30."
+        try volume 30
+        see "volume 30" "$(level 30)"
+        ;;
+    volumeup)
+        film
+        prep volume 30
+        see "volume 30" "$(level 30)"
+        [[ -n $dry ]] || start=$(info | jq ".volume_level * 100 | round")
+        look "The sound gets a little louder: from 30 to 40."
+        try volumeup
+        see "louder, at most about 40" ".volume_level * 100 - ${start:-0} | . >= 3 and . <= 17"
+        ;;
+    volumedown)
+        film
+        prep volume 30
+        see "volume 30" "$(level 30)"
+        [[ -n $dry ]] || start=$(info | jq ".volume_level * 100 | round")
+        look "The sound gets a little quieter: from 30 to 20."
+        try volumedown
+        see "quieter, at least about 20" ".volume_level * 100 - ${start:-0} | . >= -17 and . <= -3"
+        ;;
+    volumemute)
+        film
+        look "The sound goes off, and comes back a few seconds later."
+        try volumemute
+        see "muted" .volume_muted
+        [[ -n $dry ]] || sleep "$lead"
+        try volumemute false
+        see "not muted" '.volume_muted | not'
+        ;;
+    status)
+        at_two
+        look "Here on the screen: the film's title, a time just after 2:00 and volume 30, as on the TV (OK on the remote shows them)."
+        try status
+        says '^State: PLAYING'
+        says '^Time: 00:02:'
+        says '^Volume: (2[6-9]|3[0-4])$'
+        ;;
+    info)
+        at_two
+        look "Here on the screen: a long list; its title, current_time (just after 120) and volume_level (0.3) fit the TV."
+        try info
+        says '^player_state: PLAYING'
+        says '^current_time: 1[1-5][0-9]'
+        says '^volume_level: 0\.(2[6-9]|3)'
+        ;;
+    info_json)
+        at_two
+        look "Here on the screen: the same list as JSON; its title, current_time and volume_level fit the TV."
+        try info -j
+        [[ -n $dry ]] || holds "$said" "$(between 118 160) and $(level 30)" || trouble "this is not JSON with PLAYING, 2:00 and volume 30"
+        ;;
+    save)
+        go_to 2:00 120
+        [[ -n $dry ]] || rm -f "$tmp/state.json"
+        look "The film plays on at about 2:00; saving changes nothing on the TV."
+        try save "$tmp/state.json"
+        [[ -n $dry || -s $tmp/state.json ]] || trouble "no file was saved"
+        ;;
+    restore)
+        if [[ ! -s $tmp/state.json ]]; then
+            go_to 2:00 120
+            prep save "$tmp/state.json"
+        fi
+        prep stop
+        look "The film is gone now, and comes back at about 2:00."
+        try restore "$tmp/state.json"
+        starts "it plays from about 2:00" "$(between 115 160)"
+        ;;
+    cast_subtitles)
+        stop_serving
+        look "A test picture with a counter, a beep, and subtitles: 'batt subtitle 1', 2, 3..."
+        local_film
+        codes=${codes:-none, it serves the film until its end}
+        ;;
+    subs_off)
+        local_film
+        prep subs 1
+        see "subtitle track 1" '.current_subtitle_tracks == [1]'
+        look "The subtitles go away: no new one for 10 seconds, while the counter runs on."
+        try subs -n
+        see "no subtitles" '.current_subtitle_tracks == []'
+        ;;
+    subs_list)
+        local_film
+        look "Here on the screen: one subtitle track, with the number 1."
+        try subs -l
+        says '^1[[:space:]]'
+        ;;
+    subs)
+        local_film
+        prep subs -n
+        see "no subtitles" '.current_subtitle_tracks == []'
+        look "The subtitles are off now, and come back: a new one every 3 seconds."
+        try subs 1
+        see "subtitle track 1" '.current_subtitle_tracks == [1]'
+        ;;
+    cast_ytdlp_urls)
+        prep stop
+        look "Big Buck Bunny from YouTube plays (without the YouTube app), with picture and sound."
+        try cast "$youtube"
+        patience=$limit see "it plays" "$playing and .app_id == \"CC1AD845\""
+        ;;
+    add)
+        fresh
+        look "The film jumps to its end; then a second one starts, Elephants Dream. Wait for it (about 10 s)."
+        try add "$second"
+        prep skip
+        see_next "Elephants Dream plays" "$playing and .content_id == \"$second\""
+        ;;
+    add_play_next)
+        fresh
+        prep add "$third"
+        look "The film jumps to its end; then Elephants Dream starts, not the Sintel trailer. Wait for it (about 10 s)."
+        try add -n "$second"
+        prep skip
+        see_next "Elephants Dream plays" "$playing and .content_id == \"$second\""
+        ;;
+    remove)
+        fresh
+        prep add "$second"
+        look "The film jumps to its end, and NO second film starts. Wait to be sure (about 10 s)."
+        try remove "$second"
+        prep skip
+        no_next
+        ;;
+    clear)
+        fresh
+        prep add "$second"
+        look "The film stops, and NO second film starts. Wait to be sure (about 10 s)."
+        try clear
+        no_next
+        ;;
+    cast_site)
+        prep stop
+        look "A web page shows: 'Example Domain'."
+        try cast_site https://example.com/
+        see "the DashCast app runs" '.app_id == "84912283"'
+        ;;
+    stop)
+        film
+        look "The film stops, and the TV goes back to its home screen or screensaver."
+        try stop
+        see "the player is closed" '.app_id != "CC1AD845"'
+        ;;
+    stop_force)
+        film
+        look "The film stops, and the TV goes back to its home screen or screensaver (another app may flash by)."
+        try stop -f
+        see "the player is closed" '.app_id | IN("CC1AD845", "38579375") | not'
+        ;;
+    cast_from_youtube)
+        prep stop
+        key y "👉 With the remote, open the YouTube app on the TV.   y = it shows its videos   any other key = it does not:"
+        echo "$REPLY"
+        [[ $REPLY == [yY] ]] || { unready="YouTube was not open: nothing was cast"; return; }
+        [[ -n $dry ]] || timing="the TV's app before: $(info | jq -r '.display_name // "none that it reports"'); "
+        look "The YouTube app goes away, and Big Buck Bunny plays."
+        start=$(ms)
+        try cast "$film"
+        if starts "the film plays" "$film_plays"; then
+            start=$(($(ms) - start))
+            timing+="playing after $((start / 1000)).$((start % 1000 / 100)) s, over 10 s: $( ((start > 10000)) && echo yes || echo no)"
+        else
+            timing+="it did not play within $((($(ms) - start) / 1000)) s"
+        fi
+        [[ -n $dry ]] || note "$timing"
+        ;;
+    scan)
+        look "Here on the screen: the list of TVs below has $dev. Nothing changes on a TV."
+        try scan
+        [[ -n $unasked ]] || says "^${dev//./\\.} - "
+        ;;
+    *) fail "no commands for the row $1" ;;
+    esac
+}
+
+# --- asking ------------------------------------------------------------------------------------------------------
+# ops.sh has no one-key question; if a second script wants one, move `key` there.
+
+auto=''
+[[ -n $rehearse && ! -t 0 ]] && auto=1
+
+# key DEFAULT QUESTION: one key into REPLY. DEFAULT is the answer of a rehearsal without a terminal.
+key() {
+    [[ -n $dry || -n $auto ]] || line_mode # first: a key pressed before the question does not answer it
+    printf '%s%s%s ' "$_Y" "$2" "$_0"
+    REPLY=$1
+    [[ -n $dry || -n $auto ]] || read -rsn1 REPLY || fail "the terminal is gone"
+}
+# typed QUESTION: a line into REPLY; empty in a rehearsal without a terminal.
+typed() {
+    REPLY=''
+    [[ -n $auto ]] || line_mode
+    printf '%s ' "$1"
+    if [[ -n $auto ]]; then echo; else IFS= read -r REPLY || fail "the terminal is gone"; fi
+    REPLY=${REPLY//[[:cntrl:]]/}
+}
+
+# ask ROW: the answer, into the results. Fails to have the row run again.
+ask() {
+    local answer='' result words=''
+    [[ -z $unasked ]] || answer=s words=$unasked
+    [[ -z $unready ]] || note "Not ready for this row: $unready. r runs it again, s skips it."
+    while [[ -z $answer ]]; do
+        key p "❓ Did it?   p = pass   f = fail   s = skip   r = run it again:"
+        case $REPLY in
+        [pP]) echo pass; answer=p ;;
+        [fF]) echo fail; answer=f; typed "   What did you see or hear? (Enter: no words)"; words=$REPLY ;;
+        [sS]) echo skip; typed "   Why skip it? (a reason is needed)"; words=$REPLY; [[ -z $words ]] || answer=s ;;
+        [rR])
+            echo again
+            served
+            [[ -z $unready$problem ]] || before+="; an earlier try: $unready${unready:+${problem:+; }}$problem"
+            return 1
+            ;;
+        *) echo ;;
+        esac
+    done
+    served
+    result=$(judge "$answer" "$problem" "$unready")
+    words=${words:+; \"$words\"}
+    if [[ $answer != f && $result == fail ]]; then
+        note "The script measured a problem: that is a fail. Your answer is written down too."
+        if [[ $answer == p ]]; then words="; you: pass"; else words="; you: skip$words"; fi
+    fi
+    words+="${timing:+; $timing}${unready:+; getting ready: $unready}${problem:+; $problem}$before"
+    words=${words#; }
+    results+=("| \`$1\` | $result | ${codes:--} | ${words//|/\/} |")
+    done_rows+=("$1")
+    case $result in
+    pass) ok "$1" ;;
+    *) printf '%s!!   %s: %s  %s%s\n' "$_Y" "$1" "$result" "$words" "$_0" ;;
+    esac
+}
+
+# --- the end, however it comes -----------------------------------------------------------------------------------
+
+gone=''
+leave() { # once: at the end of the run, or from the EXIT trap
+    local r left=()
+    [[ -z $gone ]] || return 0
+    gone=1
+    trap '' INT HUP TERM # the results and the clean-up are not interrupted; every command has its limit
+    if ((${#results[@]})); then
+        step "The answers"
+        printf '| Row | Result | Exit code | Words, measurements |\n|---|---|---|---|\n'
+        printf '%s\n' "${results[@]}"
+        for r in "${only[@]}"; do [[ " ${done_rows[*]} " == *" $r "* ]] || left+=("$r"); done
+        ((${#left[@]} == 0)) || printf '\nNot run: %s\n' "${left[*]}"
+    fi
+    if [[ -n $volume ]]; then
+        step "Putting the TV back: stop, volume $volume"
+        stop_serving
+        limit=20 problem=''
+        batt -d "$dev" stop || trouble "batt stop failed"
+        batt -d "$dev" volume "$volume" || trouble "batt volume failed"
+        batt -d "$dev" volumemute "$muted" || trouble "batt volumemute failed"
+        see "stopped, volume $volume, muted: $muted" "($playing | not) and $(level "$volume") and .volume_muted == $muted"
+        [[ -z $problem ]] || attn "the TV is not as it was: stop it, and set volume $volume (muted: $muted) with its remote"
+    fi
+    # for ops.sh's own end: herdr finds its socket, and so your agent, through this folder
+    if [[ -n $xdg ]]; then export XDG_CONFIG_HOME=$xdg; else unset XDG_CONFIG_HOME; fi
+    [[ -z $fake ]] || kill "$fake" 2>/dev/null
+    [[ -z $tmp ]] || rm -rf "$tmp"
+}
+
+# verdict: the last line. An open point is an `attn`: without one, ops.sh takes the errand for this check off the list.
+verdict() {
+    local failed skipped count todo=''
+    failed=$(printf '%s\n' "${results[@]}" | grep -c '^| [^|]* | fail |')
+    skipped=$(printf '%s\n' "${results[@]}" | grep -c '^| [^|]* | skip |')
+    count="${#results[@]} rows: $((${#results[@]} - failed - skipped)) passed, $failed failed, $skipped skipped"
+    ((failed == 0)) || todo+="; $failed failed: run again after a fix with --only ROW"
+    if [[ -z $rehearse ]]; then
+        ((skipped == 0)) || todo+="; $skipped skipped: accept or refuse the reasons"
+        [[ -n $whole && $dev == "$den" ]] || todo+="; this was not the full check on Den TV 2, which a verdict needs"
+    fi
+    todo="${_OPS_ATTN:-}$todo"
+    [[ -z $todo ]] || attn "${todo#; }"
+    if [[ -n $rehearse ]]; then
+        finish "rehearsal done, no verdict ($count)"
+    elif [[ -z $whole || $dev != "$den" ]]; then
+        finish "done, no verdict ($count)"
+    elif ((failed)); then
+        finish "VERDICT: FAIL ($count)"
+    elif ((skipped)); then
+        finish "VERDICT: OPEN, until the reasons of the skipped rows are accepted ($count)"
+    else
+        finish "VERDICT: PASS ($count)"
+    fi
+}
+
+# --- the run -----------------------------------------------------------------------------------------------------
+
+whole=''
+((${#only[@]})) || { only=("${rows[@]}"); whole=1; }
+
+# one_run: two runs on one TV would take each other's volume for the TV's own. The lock ends with the script (fd 9).
+one_run() {
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/batt-hw-check-$dev.lock" && flock -n 9 || fail "another hardware check is using $dev"
+}
+
+confirm() {
+    if [[ -n $auto ]]; then
+        note "[rehearsal] would ask you to confirm the TV"
+    elif [[ $dev == "$den" ]]; then
+        key n "❓ Is Den TV 2 on, free, and in front of you?   y = start   any other key = stop:"
+        echo "$REPLY"
+        [[ $REPLY == [yY] ]] || fail "not confirmed: nothing was sent to a TV"
+    else
+        typed "❓ This is not the usual TV. Type its address to use it:"
+        [[ $REPLY == "$dev" ]] || fail "not confirmed: nothing was sent to a TV"
+    fi
+}
+
+# --self-check: nothing here talks to a TV, not even a pretend one. Each check is a subshell, with stand-ins for the
+# TV (`info`) and for batt.
+self_check() {
+    local a dry_run bad=0 me=$repo/tools/hw-check
+    wrong() { echo "self-check: $*"; bad=1; }
+    for a in 192.168.1.68 127.0.0.2 10.0.0.255; do is_address "$a" || wrong "refused $a"; done
+    for a in '' 'Den TV 2' den 192.168.1.068 192.168.1.256 192.168.1 1.2.3.4.5 fe80::1 $'127.0.0.2\nx' '127.0.0.2 '; do
+        ! is_address "$a" || wrong "took '$a'"
+    done
+    if is_loopback "$den" || is_loopback 127.evil || ! is_loopback 127.0.0.2; then wrong is_loopback; fi
+    [[ "$(judge p '' '') $(judge s '' '') $(judge f '' '') $(judge p x '') $(judge s x '') $(judge p '' x) $(judge s '' x)" == "pass skip fail fail fail fail skip" ]] || wrong judge
+
+    # which TV; --dry-run, so that a broken rule here still contacts nothing
+    ! "$me" --dry-run --device 'Den TV 2' >/dev/null 2>&1 || wrong "took a name for an address"
+    ! "$me" --dry-run --device "$master" >/dev/null 2>&1 || wrong "took the Master bedroom TV's address"
+    ! OPS_REHEARSE=1 "$me" --dry-run --device "$den" >/dev/null 2>&1 || wrong "a rehearsal took a real TV"
+    may() { (dev=$1 && may_use "$2") >/dev/null; }
+    if ! may "$den" '' || ! may 192.0.2.1 'Den TV 3'; then wrong "may_use refused a TV"; fi
+    if may "$den" 'Master Bedroom TV' || may 192.0.2.1 'the master' || may 192.0.2.1 ''; then wrong "may_use took a TV"; fi
+    yes_to() { (dev=$1 answer=$2 auto='' && key() { REPLY=$answer; } && typed() { REPLY=$answer; } && confirm) >/dev/null; }
+    if ! yes_to "$den" y || ! yes_to 192.0.2.1 192.0.2.1; then wrong "confirm refused a yes"; fi
+    if yes_to "$den" n || yes_to 192.0.2.1 y || yes_to 192.0.2.1 "$den"; then wrong "confirm took a no"; fi
+
+    (
+        dev=self-check.$$
+        trap 'rm -f "${XDG_RUNTIME_DIR:-/tmp}/batt-hw-check-$dev.lock"' EXIT
+        one_run && ! (exec 9>&- && one_run)
+    ) >/dev/null || wrong "two runs at once on one TV"
+    # the whole script, up to a TV that does not answer: batt only runs away from your config, and never for a Master
+    a=$(mktemp -d)
+    printf '#!/bin/sh\necho "$XDG_CONFIG_HOME $*" >>%q/calls\n' "$a" >"$a/batt"
+    printf '#!/bin/sh\necho ready\nexec sleep 20\n' >"$a/tv"
+    printf '#!/bin/sh\necho "{\\"name\\": \\"$TV\\"}"\n' >"$a/curl"
+    chmod +x "$a/batt" "$a/tv" "$a/curl"
+    whole_run() {
+        TV=$1 OPS=$a XDG_RUNTIME_DIR=$a XDG_CONFIG_HOME=/yours OPS_REHEARSE=1 FAKE_DEVICE=$a/tv PATH=$a:$PATH \
+            "$me" --device 127.0.0.9 --batt "$a/batt" >/dev/null 2>&1 </dev/null
+    }
+    if whole_run 'Master TV' || [[ -e $a/calls ]]; then wrong "a run goes on with a TV named Master"; fi
+    whole_run 'Den TV'
+    if ! grep -q 'info -j$' "$a/calls" || grep -q '^/yours' "$a/calls"; then wrong "batt runs with your config"; fi
+    rm -rf "$a"
+
+    # the rows: all there, all with commands, and measured where the TV can tell
+    ((${#rows[@]} == 34)) || wrong "${#rows[@]} rows, not 34"
+    dry_run=$("$me" --dry-run) || wrong "--dry-run"
+    for a in 'cast .* -t 1:01' 'cast .* -l .*check' 'cast .* -v 30' 'add -n http.*' 'stop -f' 'subs -n' 'subs -l' 'subs 1' \
+        'info' 'info -j' 'volumemute' 'volumemute false'; do
+        grep -qE "^ +\\$ batt -d $den $a\$" <<<"$dry_run" || wrong "no row runs: $a"
+    done
+    # A TV on which the row's command does nothing: every row has to notice. (cast_subtitles: see local_film below.)
+    for a in "${rows[@]}"; do
+        [[ $a == cast_from_youtube ]] || grep -q "| \`$a\` |" "$repo/docs/catt-compat.md" || wrong "no compat row $a"
+        [[ $a == cast_subtitles ]] ||
+            (
+                dev=$den lead=0 patience=0 limit=0 tmp=/nonexistent volume=0.3 state=PLAYING track=1 app=CC1AD845
+                case $a in
+                cast | cast_* | restore) state=UNKNOWN app=other ;;
+                play) state=PAUSED ;;
+                volume) volume=0.15 ;;
+                subs) track= ;;
+                esac
+                # made here: inside `see` its own variables would hide these
+                tells=$(printf '{"volume_level": %s, "volume_muted": false, "player_state": "%s", "content_id": "%s", "app_id": "%s",
+                    "current_time": 300, "duration": 596, "current_subtitle_tracks": [%s]}' "$volume" "$state" "$film" "$app" "$track")
+                holds "$tells" true || exit 1
+                info() { echo "$tells"; }
+                batt() { said=''; }
+                local_film() { :; }
+                reachable() { :; }
+                bar() { :; }
+                sleep() { SECONDS=$((SECONDS + 30)); }
+                key() { REPLY=y; }
+                run_row "$a"
+                [[ -n $tried && -n $problem ]]
+            ) >/dev/null 2>&1 || wrong "$a does not notice a command that does nothing"
+    done
+
+    # what is measured
+    local on='{"volume_level": 0.3, "player_state": "PLAYING", "content_id": "x", "display_name": "YouTube"}'
+    (
+        tmp=x patience=0 serving='' tells=$on gives=0
+        info() { echo "$tells"; }
+        batt() { return "$gives"; }
+        problem='' && see it "$playing" && [[ -z $problem ]] || exit 1
+        ! see it "$film_plays" && [[ -n $problem ]] || exit 1
+        tells='{}' && ! see it '.volume_muted | not' || exit 1
+        problem=early && try stop && [[ -z $problem && $unready == early ]] || exit 1
+        gives=1 && try stop && [[ $problem == *"code 1"* ]] || exit 1
+        gives=124 && try stop && [[ $problem == *"not done"* && $codes == "0, 1, 124" ]] || exit 1
+        said='State: PAUSED' problem='' && says '^State: PLAYING' && [[ -n $problem ]]
+    ) >/dev/null || wrong "see, try or says"
+    (
+        dev=$den patience=0
+        sleep() { SECONDS=$((SECONDS + 5)); }
+        bar() { :; }
+        info() { if ((SECONDS - began < 8)); then echo '{"volume_level": 0.3, "player_state": "IDLE"}'; else echo "$on"; fi; }
+        began=$SECONDS
+        no_next
+        [[ $problem == *"second film"* ]] || exit 1
+        problem='' began=$((SECONDS + 1000))
+        no_next
+        [[ -z $problem ]]
+    ) >/dev/null || wrong "no_next misses a second film that starts late"
+    (
+        tells='{"volume_level": 0.3, "volume_muted": true}' asked=0 calls=''
+        info() { echo "$tells"; }
+        batt() { calls+="$3 $4"; }
+        key() { asked=1; }
+        sound_on
+        [[ $asked == 1 && $calls == "volumemute false" ]] || exit 1
+        asked=0 tells=${tells/true/false}
+        sound_on
+        [[ $asked == 0 ]]
+    ) >/dev/null || wrong "sound_on leaves the TV muted"
+    # asks KEYS PROBLEM UNREADY WANTED: ask, with these keys; the typed words are none, then "dog"
+    asks() { (
+        keys=$1 problem=$2 unready=$3 results=() codes=0 timing='' dog=''
+        key() { [[ -n $keys ]] || exit 1; REPLY=${keys:0:1} keys=${keys:1}; }
+        typed() { REPLY=$dog dog=dog; }
+        ask cast >/dev/null
+        code=$?
+        [[ "$code ${results[*]}$before" == "$4" ]]
+    ); }
+    asks p '' '' '0 | `cast` | pass | 0 |  |' || wrong "ask: pass"
+    asks ss '' '' '0 | `cast` | skip | 0 | "dog" |' || wrong "ask: a skip needs a reason"
+    asks p late '' '0 | `cast` | fail | 0 | you: pass; late |' || wrong "ask: your pass is lost, or hides a problem"
+    asks ss late '' '0 | `cast` | fail | 0 | you: skip; "dog"; late |' || wrong "ask: your skip is lost, or hides a problem"
+    asks ss '' closed '0 | `cast` | skip | 0 | "dog"; getting ready: closed |' || wrong "ask: a row that did not get ready cannot be skipped"
+    asks r late '' '1 ; an earlier try: late' || wrong "ask: r loses the problem"
+    (
+        patience=0 limit=0 reply=y problem='' tried=''
+        tells=$on tick=0
+        info() { echo "$tells"; }
+        ms() { echo $tick; }
+        reachable() { false; }
+        prep() { :; }
+        try() { tried=1 tick=12000; }
+        key() { REPLY=$reply; }
+        run_row cast_from_youtube
+        [[ -n $tried && $problem == *"the network, not batt" && $timing == *YouTube*"did not play within 12 s" ]] || exit 1
+        tells=${on/\"x\"/\"$film\"} tick=0 problem=''
+        run_row cast_from_youtube
+        [[ -z $problem && $timing == *"after 12.0 s, over 10 s: yes" ]] || exit 1
+        reply=x tried=''
+        run_row cast_from_youtube
+        [[ -z $tried && -z $problem && -n $unready ]]
+    ) >/dev/null || wrong "cast_from_youtube: without YouTube, on YouTube's own video, or its time"
+    (
+        tmp=$(mktemp -d) limit=0 batt=$tmp/batt problem='' serving='' tells='{"volume_level": 0.3, "player_state": "PLAYING", "media_metadata": {"title": "film"}}'
+        trap 'stop_serving; rm -rf "$tmp"' EXIT
+        printf '#!/bin/sh\nexec sleep 5\n' >"$batt" && chmod +x "$batt" && : >"$tmp/film.mp4"
+        info() { echo "$tells"; }
+        prep() { tells='{}'; }
+        local_film
+        [[ -n $problem && -n $serving ]] || exit 1
+        stop_serving
+        limit=1 problem=''
+        try stop
+        [[ $problem == *"not done"* ]] || exit 1
+        problem='' && printf '#!/bin/sh\nexit 3\n' >"$batt"
+        local_film
+        [[ $problem == *"exit code 3"* ]]
+    ) >/dev/null || wrong "local_film takes the film before for its own or misses its end, or batt has no time limit"
+
+    # the end
+    (
+        volume=20 muted=false tmp='' patience=0 xdg=/mine results=() _OPS_ATTN=''
+        export XDG_CONFIG_HOME=/theirs
+        calls=''
+        batt() { calls+="$3 ${4:-};"; }
+        info() { echo "$on"; } # goes on playing, at volume 30
+        leave
+        [[ $calls == "stop ;volume 20;volumemute false;" && $_OPS_ATTN == *"volume 20"* && $XDG_CONFIG_HOME == /mine ]]
+    ) >/dev/null || wrong "leave: a TV that was not put back is silent, or XDG_CONFIG_HOME stays"
+    ends() { ( # WHOLE DEVICE RESULT ATTENTION: the last line, "open" first when the errand stays on the list
+        whole=$1 dev=$2 results=("| \`x\` | $3 | 0 |  |") rehearse='' _OPS_ATTN=$4
+        finish() { echo "${_OPS_ATTN:+open }${1%% (*}"; }
+        verdict | tail -n 1
+    ); }
+    [[ $(ends 1 "$den" pass '') == "VERDICT: PASS" ]] || wrong "verdict of a full pass"
+    [[ $(ends 1 "$den" fail '') == "open VERDICT: FAIL" ]] || wrong "verdict of a fail"
+    [[ $(ends 1 "$den" skip '') == "open VERDICT: OPEN, "* ]] || wrong "verdict of a skip"
+    [[ $(ends 1 "$den" pass 'the TV') == "open VERDICT: PASS" ]] || wrong "a TV that was not put back is forgotten"
+    [[ $(ends '' "$den" pass '')$(ends 1 127.0.0.2 pass '') == "open done, no verdictopen done, no verdict" ]] || wrong "a verdict without the full check"
+    ((bad == 0)) && echo "self-check ok"
+    return $bad
+}
+if [[ -n $check ]]; then self_check; exit; fi
+
+banner() {
+    step "batt hardware check, run on $(uname -n)"
+    printf '%s     📺 %s  (%s%s)%s\n' "$_B" "$dev" "$name" "$1" "$_0"
+    note "No other TV is touched. The Master bedroom TV is in use: never a target."
+}
+
+if [[ -n $dry ]]; then
+    banner ''
+    tmp=/tmp/hw-check # only printed
+    for row in "${only[@]}"; do step "$row"; run_row "$row"; done
+    exit 0
+fi
+
+[[ -n $batt ]] || {
+    batt=$repo/target/release/batt
+    [[ -x $batt && -z $(find "$repo/src" "$repo/Cargo.toml" "$repo/Cargo.lock" -newer "$batt" -print -quit) ]] ||
+        fail "no up-to-date $batt: in $repo, cargo build --release --bin batt --example fake_device (nothing to build? --batt $batt)"
+}
+batt=$(realpath -- "$batt") && [[ -x $batt && -f $batt ]] || fail "--batt is not a program"
+[[ -t 0 || -n $auto ]] || fail "needs a terminal: you answer after every row"
+
+# As $OPS/<name>.sh (a link to this file) the log takes that name.
+log=$(basename "$0" .sh)
+[[ $log =~ -batt-hw-check-[0-9]{8}$ ]] || log=$(uname -n)-batt-hw-check-$(date +%Y%m%d)
+[[ -n $rehearse ]] || OPS_FROM=${OPS_FROM:-$(ops_agent_pane castiron)} # the agent that records the run
+# The log's `tee` must outlive Ctrl-C and a closed window: started while both are ignored, it ignores them too.
+trap '' INT HUP
+ops_log "$log"
+eval "exits=($(trap -p EXIT))" # ops.sh's own: trap -- '...' EXIT
+# shellcheck disable=SC2064,SC2154 # its text, now
+trap "rc=\$?; leave; (exit \$rc); ${exits[2]}" EXIT
+trap '_OPS_FAIL="stopped with Ctrl-C"; exit 130' INT
+trap '_OPS_FAIL="the window was closed"; exit 129' HUP
+trap '_OPS_FAIL="stopped"; exit 143' TERM
+
+ops_requires "run:command -v jq" "run:command -v yt-dlp" "run:command -v curl" -- "the rows need these programs"
+tmp=$(mktemp -d) || fail "no temporary folder"
+mkdir "$tmp/config"
+export XDG_CONFIG_HOME=$tmp/config # not your catt.cfg: no default device, no aliases
+unset "${!BATT_@}" # batt's test settings
+
+one_run
+if [[ -n $rehearse ]]; then
+    : >"$tmp/fake"
+    "${FAKE_DEVICE:-$(dirname "$batt")/examples/fake_device}" --address "$dev" >"$tmp/fake" 2>&1 9>&- &
+    fake=$!
+    for _ in {1..100}; do grep -q '^ready' "$tmp/fake" && break; sleep 0.05; done
+    grep -q '^ready' "$tmp/fake" || fail "the pretend TV did not start: $(cat "$tmp/fake")"
+fi
+
+# The name comes from the TV's setup page: a plain web request, no Cast command.
+tv_name=$(curl -fsS -m 5 --noproxy '*' "http://$dev:8008/setup/eureka_info?params=name" 2>/dev/null | jq -r '.name // empty' 2>/dev/null | tr -d '[:cntrl:]')
+if [[ -n $tv_name ]]; then banner "; it calls itself \"$tv_name\""; else banner "; it does not tell its name"; fi
+may_use "$tv_name"
+note "$("$batt" --version) $batt"
+if [[ $batt == "$repo"/* ]]; then
+    note "its repository: $(git -C "$repo" describe --always --dirty --abbrev=12 2>/dev/null)"
+else
+    note "its commit is not known (--batt)"
+fi
+for url in "$film" "$second" "$third"; do
+    reachable "$url" || fail "$url does not answer: rows would fail for the network, not for batt. Nothing was sent to a TV"
+done
+confirm
+
+state=$(info)
+holds "$state" true || fail "$dev does not answer: is the TV on? No row was run"
+muted=$(jq -r .volume_muted <<<"$state")
+volume=$(jq -r '.volume_level * 100 | round' <<<"$state")
+batt -d "$dev" volume 30
+
+n=0
+for row in "${only[@]}"; do
+    n=$((n + 1)) before=''
+    while :; do
+        problem='' unready='' tried='' codes='' said='' timing='' unasked=''
+        step "$n of ${#only[@]}: $row"
+        run_row "$row"
+        ask "$row" && break
+    done
+done
+
+leave
+verdict

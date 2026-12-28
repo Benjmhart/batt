@@ -1,0 +1,313 @@
+# Differences between catt and batt that tools/catt-diff accepts: case<TAB>row<TAB>line
+#
+# The row is the test of a `deviation` row in docs/catt-compat.md that gives the reason. The line is one `-`
+# (catt) or `+` (batt) line of the case's diff, exactly. A difference that is a bug in batt is not listed: the
+# run fails on it until it is fixed.
+cast	media_messages	+      "streamType":"BUFFERED"},
+cast	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast	media_messages	-      "customData":{},
+cast	media_messages	-      "streamType":null},
+cast	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast.running	media_messages	+      "streamType":"BUFFERED"},
+cast.running	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast.running	media_messages	-      "customData":{},
+cast.running	media_messages	-      "streamType":null},
+cast.running	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast.stdin	media_messages	+      "streamType":"BUFFERED"},
+cast.stdin	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast.stdin	media_messages	-      "customData":{},
+cast.stdin	media_messages	-      "streamType":null},
+cast.stdin	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast.local	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast.local	local_file_server	+      "media":{"contentId":"http://<lan>:<port>/<random>",
+cast.local	media_messages	+      "streamType":"BUFFERED"},
+cast.local	ip_device_name	+stdout: Playing "bare" on "127.0.0.2"...
+cast.local	media_messages	-      "customData":{},
+cast.local	local_file_server	-      "fetch":"http://<lan>:<port>/?loaded_from_catt",
+cast.local	local_file_server	-      "media":{"contentId":"http://<lan>:<port>/?loaded_from_catt",
+cast.local	media_messages	-      "streamType":null},
+cast.local	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /?loaded_from_catt HTTP/1.1" 200 - video/mp4 - 18.00 B
+cast.local	ip_device_name	-stdout: Playing "bare" on "Fake TV"...
+cast.image	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast.image	local_file_server	+      "media":{"contentId":"http://<lan>:<port>/<random>",
+cast.image	media_messages	+      "streamType":"BUFFERED"},
+cast.image	ip_device_name	+stdout: Showing "photo" on "127.0.0.2"...
+cast.image	media_messages	-      "customData":{},
+cast.image	local_file_server	-      "fetch":"http://<lan>:<port>/?loaded_from_catt",
+cast.image	local_file_server	-      "media":{"contentId":"http://<lan>:<port>/?loaded_from_catt",
+cast.image	media_messages	-      "streamType":null},
+cast.image	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /?loaded_from_catt HTTP/1.1" 200 - image/png - 19.00 B
+cast.image	ip_device_name	-stdout: Showing "photo" on "Fake TV"...
+cast.remote_image	media_messages	+      "streamType":"BUFFERED"},
+cast.remote_image	ip_device_name	+stdout: Showing "photo" on "127.0.0.2"...
+cast.remote_image	media_messages	-      "customData":{},
+cast.remote_image	media_messages	-      "streamType":null},
+cast.remote_image	ip_device_name	-stdout: Showing "photo" on "Fake TV"...
+cast.not_found	cast_ytdlp_urls	-stderr: ERROR: [generic] nosuch: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)
+cast_ytdlp_urls	media_messages	+      "streamType":"BUFFERED"},
+cast_ytdlp_urls	cast_ytdlp_urls	+      "title":"clip"},
+cast_ytdlp_urls	cast_ytdlp_urls	+stdout: Playing "clip" on "127.0.0.2"...
+cast_ytdlp_urls	media_messages	-      "customData":{},
+cast_ytdlp_urls	media_messages	-      "streamType":null},
+cast_ytdlp_urls	cast_ytdlp_urls	-      "title":"Clip"},
+cast_ytdlp_urls	cast_ytdlp_urls	-stdout: Playing "Clip" on "Fake TV"...
+cast_subtitles	cast_subtitles	+      "name":"sub",
+cast_subtitles	media_messages	+      "streamType":"BUFFERED",
+cast_subtitles	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_subtitles	media_messages	-      "customData":{},
+cast_subtitles	cast_subtitles	-      "edgeColor":"#000000FF",
+cast_subtitles	cast_subtitles	-      "edgeType":"OUTLINE"},
+cast_subtitles	cast_subtitles	-      "name":"en-US - 1 Subtitle",
+cast_subtitles	media_messages	-      "streamType":null,
+cast_subtitles	cast_subtitles	-      "textTrackStyle":{"backgroundColor":"#FFFFFF00",
+cast_subtitles	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_subtitles.local	cast_subtitles	+      "contentType":"text/vtt;charset=utf-8",
+cast_subtitles.local	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast_subtitles.local	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast_subtitles.local	local_file_server	+      "media":{"contentId":"http://<lan>:<port>/<random>",
+cast_subtitles.local	cast_subtitles	+      "name":"film",
+cast_subtitles.local	media_messages	+      "streamType":"BUFFERED",
+cast_subtitles.local	local_file_server	+      "trackContentId":"http://<lan>:<port>/<random>",
+cast_subtitles.local	ip_device_name	+stdout: Playing "bare" on "127.0.0.2"...
+cast_subtitles.local	cast_subtitles	-      "contentType":"text/vtt",
+cast_subtitles.local	media_messages	-      "customData":{},
+cast_subtitles.local	cast_subtitles	-      "edgeColor":"#000000FF",
+cast_subtitles.local	cast_subtitles	-      "edgeType":"OUTLINE"},
+cast_subtitles.local	local_file_server	-      "fetch":"http://<lan>:<port>/<tmp>/<random>.vtt",
+cast_subtitles.local	local_file_server	-      "fetch":"http://<lan>:<port>/?loaded_from_catt",
+cast_subtitles.local	local_file_server	-      "media":{"contentId":"http://<lan>:<port>/?loaded_from_catt",
+cast_subtitles.local	cast_subtitles	-      "name":"en-US - 1 Subtitle",
+cast_subtitles.local	media_messages	-      "streamType":null,
+cast_subtitles.local	cast_subtitles	-      "textTrackStyle":{"backgroundColor":"#FFFFFF00",
+cast_subtitles.local	local_file_server	-      "trackContentId":"http://<lan>:<port>/<tmp>/<random>.vtt",
+cast_subtitles.local	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /<tmp>/<random>.vtt HTTP/1.1" 200 - text/vtt - 46.00 B
+cast_subtitles.local	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /?loaded_from_catt HTTP/1.1" 200 - video/mp4 - 18.00 B
+cast_subtitles.local	ip_device_name	-stdout: Playing "bare" on "Fake TV"...
+cast_subtitles.remote_video	cast_subtitles	+      "contentType":"text/vtt;charset=utf-8",
+cast_subtitles.remote_video	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast_subtitles.remote_video	cast_subtitles	+      "name":"film",
+cast_subtitles.remote_video	media_messages	+      "streamType":"BUFFERED",
+cast_subtitles.remote_video	local_file_server	+      "trackContentId":"http://<lan>:<port>/<random>",
+cast_subtitles.remote_video	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_subtitles.remote_video	cast_subtitles	-      "contentType":"text/vtt",
+cast_subtitles.remote_video	media_messages	-      "customData":{},
+cast_subtitles.remote_video	cast_subtitles	-      "edgeColor":"#000000FF",
+cast_subtitles.remote_video	cast_subtitles	-      "edgeType":"OUTLINE"},
+cast_subtitles.remote_video	local_file_server	-      "fetch":"http://<lan>:<port>/<tmp>/<random>.vtt",
+cast_subtitles.remote_video	cast_subtitles	-      "name":"en-US - 1 Subtitle",
+cast_subtitles.remote_video	media_messages	-      "streamType":null,
+cast_subtitles.remote_video	cast_subtitles	-      "textTrackStyle":{"backgroundColor":"#FFFFFF00",
+cast_subtitles.remote_video	local_file_server	-      "trackContentId":"http://<lan>:<port>/<tmp>/<random>.vtt",
+cast_subtitles.remote_video	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /<tmp>/<random>.vtt HTTP/1.1" 200 - text/vtt - 46.00 B
+cast_subtitles.remote_video	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_subtitles.found	cast_subtitles	+      "contentType":"text/vtt;charset=utf-8",
+cast_subtitles.found	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast_subtitles.found	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast_subtitles.found	local_file_server	+      "media":{"contentId":"http://<lan>:<port>/<random>",
+cast_subtitles.found	cast_subtitles	+      "name":"film",
+cast_subtitles.found	media_messages	+      "streamType":"BUFFERED",
+cast_subtitles.found	local_file_server	+      "trackContentId":"http://<lan>:<port>/<random>",
+cast_subtitles.found	ip_device_name	+stdout: Playing "film" on "127.0.0.2"...
+cast_subtitles.found	cast_subtitles	-      "contentType":"text/vtt",
+cast_subtitles.found	media_messages	-      "customData":{},
+cast_subtitles.found	cast_subtitles	-      "edgeColor":"#000000FF",
+cast_subtitles.found	cast_subtitles	-      "edgeType":"OUTLINE"},
+cast_subtitles.found	local_file_server	-      "fetch":"http://<lan>:<port>/<tmp>/<random>.vtt",
+cast_subtitles.found	local_file_server	-      "fetch":"http://<lan>:<port>/?loaded_from_catt",
+cast_subtitles.found	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /?loaded_from_catt HTTP/1.1" 200 - video/mp4 - 18.00 B
+cast_subtitles.found	local_file_server	-      "media":{"contentId":"http://<lan>:<port>/?loaded_from_catt",
+cast_subtitles.found	cast_subtitles	-      "name":"en-US - 1 Subtitle",
+cast_subtitles.found	media_messages	-      "streamType":null,
+cast_subtitles.found	cast_subtitles	-      "textTrackStyle":{"backgroundColor":"#FFFFFF00",
+cast_subtitles.found	local_file_server	-      "trackContentId":"http://<lan>:<port>/<tmp>/<random>.vtt",
+cast_subtitles.found	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /<tmp>/<random>.vtt HTTP/1.1" 200 - text/vtt - 46.00 B
+cast_subtitles.found	ip_device_name	-stdout: Playing "film" on "Fake TV"...
+cast_force_default	media_messages	+      "streamType":"BUFFERED"},
+cast_force_default	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_force_default	media_messages	-      "customData":{},
+cast_force_default	media_messages	-      "streamType":null},
+cast_force_default	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_random_play	media_messages	+      "streamType":"BUFFERED"},
+cast_random_play	cast_ytdlp_urls	+      "title":"clip"},
+cast_random_play	cast_ytdlp_urls	+stdout: Playing "clip" on "127.0.0.2"...
+cast_random_play	media_messages	-      "customData":{},
+cast_random_play	media_messages	-      "streamType":null},
+cast_random_play	cast_ytdlp_urls	-      "title":"Clip"},
+cast_random_play	cast_ytdlp_urls	-stdout: Playing "Clip" on "Fake TV"...
+cast_no_subs	local_file_server	+      "fetch":"http://<lan>:<port>/<random>",
+cast_no_subs	local_file_server	+      "media":{"contentId":"http://<lan>:<port>/<random>",
+cast_no_subs	media_messages	+      "streamType":"BUFFERED"},
+cast_no_subs	ip_device_name	+stdout: Playing "film" on "127.0.0.2"...
+cast_no_subs	media_messages	-      "customData":{},
+cast_no_subs	local_file_server	-      "fetch":"http://<lan>:<port>/?loaded_from_catt",
+cast_no_subs	local_file_server	-      "media":{"contentId":"http://<lan>:<port>/?loaded_from_catt",
+cast_no_subs	media_messages	-      "streamType":null},
+cast_no_subs	local_file_server	-stderr: 127.0.0.1 - - [<time>] "GET /?loaded_from_catt HTTP/1.1" 200 - video/mp4 - 18.00 B
+cast_no_subs	ip_device_name	-stdout: Playing "film" on "Fake TV"...
+cast_no_playlist	media_messages	+      "streamType":"BUFFERED"},
+cast_no_playlist	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_no_playlist	media_messages	-      "customData":{},
+cast_no_playlist	media_messages	-      "streamType":null},
+cast_no_playlist	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_ytdl_option	media_messages	+      "streamType":"BUFFERED"},
+cast_ytdl_option	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_ytdl_option	media_messages	-      "customData":{},
+cast_ytdl_option	media_messages	-      "streamType":null},
+cast_ytdl_option	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_ytdl_option	cast_ytdl_option	-stdout: [generic] Extracting URL: http://<fake>/clip.mp4
+cast_ytdl_option	cast_ytdl_option	-stdout: [generic] clip: Downloading webpage
+cast_seek_to	media_messages	+      "streamType":"BUFFERED"},
+cast_seek_to	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_seek_to	media_messages	-      "customData":{},
+cast_seek_to	media_messages	-      "streamType":null},
+cast_seek_to	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_title	media_messages	+      "streamType":"BUFFERED"},
+cast_title	ip_device_name	+stdout: Playing "Title" on "127.0.0.2"...
+cast_title	media_messages	-      "customData":{},
+cast_title	media_messages	-      "streamType":null},
+cast_title	ip_device_name	-stdout: Playing "Title" on "Fake TV"...
+cast_volume	media_messages	+      "streamType":"BUFFERED"},
+cast_volume	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_volume	media_messages	-      "customData":{},
+cast_volume	media_messages	-      "streamType":null},
+cast_volume	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_block	media_messages	+      "streamType":"BUFFERED"},
+cast_block	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_block	media_messages	-      "customData":{},
+cast_block	media_messages	-      "streamType":null},
+cast_block	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_stream_type	ip_device_name	+stdout: Playing "clip" on "127.0.0.2"...
+cast_stream_type	media_messages	-      "customData":{},
+cast_stream_type	ip_device_name	-stdout: Playing "clip" on "Fake TV"...
+cast_site	ip_device_name	+stdout: Casting http://page.invalid/ on "127.0.0.2"...
+cast_site	cast_site	-      "requestId":"<n>",
+cast_site	cast_site	-      "sessionId":"<sid>",
+cast_site	ip_device_name	-stdout: Casting http://page.invalid/ on "Fake TV"...
+cast_site.running	cast_site	+      "payload":{"requestId":"<n>",
+cast_site.running	cast_site	+      "sessionId":"<sid>",
+cast_site.running	cast_site	+      "to":"receiver-0"}
+cast_site.running	cast_site	+      "type":"STOP"},
+cast_site.running	cast_site	+sent: {"ns":"urn:x-cast:com.google.cast.receiver",
+cast_site.running	ip_device_name	+stdout: Casting http://page.invalid/ on "127.0.0.2"...
+cast_site.running	cast_site	-      "requestId":"<n>",
+cast_site.running	cast_site	-      "sessionId":"<sid>",
+cast_site.running	ip_device_name	-stdout: Casting http://page.invalid/ on "Fake TV"...
+add	add	+      "contentType":"video/mp4",
+add	add	+      "customData":{"batt_source":"http://<fake>/clip.mp4"},
+add	add	+      "media":{"contentId":"http://<fake>/clip.mp4",
+add	add	+      "mediaSessionId":1,
+add	add	+      "metadata":{"metadataType":0,
+add	add	+      "payload":{"items":[{"autoplay":true,
+add	add	+      "requestId":"<n>",
+add	add	+      "streamType":"BUFFERED"}}],
+add	add	+      "title":"clip"},
+add	add	+      "to":"<tid>"}
+add	add	+      "type":"QUEUE_INSERT"},
+add	add	+exit 0
+add	add	+sent: {"ns":"urn:x-cast:com.google.cast.media",
+add	add	+stdout: Adding video id "clip" to the queue.
+add	add	-exit 1
+add	add	-stderr: Error: This action is not supported by the default controller.
+add_play_next	add_play_next	+      "contentType":"video/mp4",
+add_play_next	add_play_next	+      "customData":{"batt_source":"http://<fake>/clip.mp4"},
+add_play_next	add_play_next	+      "media":{"contentId":"http://<fake>/clip.mp4",
+add_play_next	add_play_next	+      "mediaSessionId":1,
+add_play_next	add_play_next	+      "metadata":{"metadataType":0,
+add_play_next	add_play_next	+      "payload":{"items":[{"autoplay":true,
+add_play_next	add_play_next	+      "requestId":"<n>",
+add_play_next	add_play_next	+      "streamType":"BUFFERED"}}],
+add_play_next	add_play_next	+      "title":"clip"},
+add_play_next	add_play_next	+      "to":"<tid>"}
+add_play_next	add_play_next	+      "type":"QUEUE_INSERT"},
+add_play_next	add_play_next	+exit 0
+add_play_next	add_play_next	+sent: {"ns":"urn:x-cast:com.google.cast.media",
+add_play_next	add_play_next	+stdout: Adding video id "clip" to the queue.
+add_play_next	add_play_next	-exit 1
+add_play_next	add_play_next	-stderr: Error: This action is not supported by the default controller.
+remove	remove	+stderr: Error: This url is not in the queue.
+remove	remove	+stdout: Removing video id "clip" from the queue.
+remove	remove	-stderr: Error: This action is not supported by the default controller.
+clear	clear	+      "mediaSessionId":1,
+clear	clear	+      "payload":{"itemIds":[1],
+clear	clear	+      "requestId":"<n>",
+clear	clear	+      "to":"<tid>"}
+clear	clear	+      "type":"QUEUE_REMOVE"},
+clear	clear	+exit 0
+clear	clear	+sent: {"ns":"urn:x-cast:com.google.cast.media",
+clear	clear	-exit 1
+clear	clear	-stderr: Error: This action is not supported by the default controller.
+pause	media_messages	-      "sessionId":"<sid>",
+pause.site	app_without_media	+stderr: Error: Nothing is currently playing.
+pause.site	app_without_media	-stderr: Error: This action is not supported by the dashcast controller.
+play	media_messages	-      "sessionId":"<sid>",
+play_toggle	media_messages	-      "sessionId":"<sid>",
+play_toggle.paused	media_messages	-      "sessionId":"<sid>",
+rewind	media_messages	-      "sessionId":"<sid>",
+rewind.past_start	rewind	+      "payload":{"currentTime":0,
+rewind.past_start	rewind	-      "payload":{"currentTime":-175,
+rewind.past_start	media_messages	-      "sessionId":"<sid>",
+ffwd	media_messages	-      "sessionId":"<sid>",
+seek	media_messages	-      "sessionId":"<sid>",
+skip	media_messages	-      "sessionId":"<sid>",
+status	status	+stdout: Track: 4
+status.live	status	+stdout: Track: 4
+info	info	+stdout: media_metadata: {"episode":3,"images":[{"url":"http://films.invalid/big.jpg"}],"metadataType":1,"season":2,"seriesTitle":"Show","title":"Big","trackNumber":4}
+info	info	+stdout: namespaces: ["urn:x-cast:com.google.cast.media"]
+info	info	+stdout: subtitle_tracks: [{"name":"Sound","trackId":1,"type":"AUDIO"},{"name":"English","trackId":2,"type":"TEXT"},{"name":"Español","trackId":3,"type":"TEXT"}]
+info	info	-stdout: media_metadata: {'episode': 3, 'images': [{'url': 'http://films.invalid/big.jpg'}], 'metadataType': 1, 'season': 2, 'seriesTitle': 'Show', 'title': 'Big', 'trackNumber': 4}
+info	info	-stdout: namespaces: ['urn:x-cast:com.google.cast.media']
+info	info	-stdout: subtitle_tracks: [{'name': 'Sound', 'trackId': 1, 'type': 'AUDIO'}, {'name': 'English', 'trackId': 2, 'type': 'TEXT'}, {'name': 'Español', 'trackId': 3, 'type': 'TEXT'}]
+info	info	-stdout: volume_control_type: attenuation
+info.idle	info	+stdout: namespaces: ["urn:x-cast:com.google.cast.sse"]
+info.idle	info	-stdout: namespaces: ['urn:x-cast:com.google.cast.sse']
+info.idle	info	-stdout: volume_control_type: attenuation
+info_json	info_json	+stdout:     "icon_url": null
+info_json	info_json	-stdout:     "icon_url": null,
+info_json	info_json	-stdout:     "volume_control_type": "attenuation"
+info_json.idle	info_json	+stdout:     "icon_url": null
+info_json.idle	info_json	-stdout:     "icon_url": null,
+info_json.idle	info_json	-stdout:     "volume_control_type": "attenuation"
+save	ip_device_name	+file config/catt/state.json: "127.0.0.2":
+save	save	+file config/catt/state.json: "track":4
+save	status	+stdout: Track: 4
+save	ip_device_name	-file config/catt/state.json: "Fake TV":
+save	save	-file config/catt/state.json: "track":null
+save.path	save	+file ./out.json: "track":4
+save.path	status	+stdout: Track: 4
+save.path	save	-file ./out.json: "track":null
+save.overwrite	save	+file ./out.json: "track":4
+save.overwrite	status	+stdout: Track: 4
+save.overwrite	status	+stdout: Track: 4
+save.overwrite	save	-file ./out.json: "track":null
+save.keep	save	+file ./out.json: "track":4
+save.keep	status	+stdout: Track: 4
+save.keep	status	+stdout: Track: 4
+save.keep	save	-file ./out.json: "track":null
+restore	restore	+      "metadata":{"metadataType":0,
+restore	media_messages	+      "streamType":"BUFFERED"},
+restore	ip_device_name	+file config/catt/state.json: "127.0.0.2":
+restore	save	+file config/catt/state.json: "track":4
+restore	status	+stdout: Track: 4
+restore	status	+stdout: Track: 4
+restore	media_messages	-      "customData":{},
+restore	restore	-      "metadata":{"images":[{"url":"http://films.invalid/big.jpg"}],
+restore	restore	-      "metadataType":0,
+restore	media_messages	-      "streamType":null},
+restore	restore	-      "thumb":"http://films.invalid/big.jpg",
+restore	ip_device_name	-file config/catt/state.json: "Fake TV":
+restore	save	-file config/catt/state.json: "track":null
+restore.path	restore	+      "metadata":{"metadataType":0,
+restore.path	media_messages	+      "streamType":"BUFFERED"},
+restore.path	save	+file ./out.json: "track":4
+restore.path	status	+stdout: Track: 4
+restore.path	status	+stdout: Track: 4
+restore.path	media_messages	-      "customData":{},
+restore.path	restore	-      "metadata":{"images":[{"url":"http://films.invalid/big.jpg"}],
+restore.path	restore	-      "metadataType":0,
+restore.path	media_messages	-      "streamType":null},
+restore.path	restore	-      "thumb":"http://films.invalid/big.jpg",
+restore.path	save	-file ./out.json: "track":null
+subs	media_messages	-      "sessionId":"<sid>",
+subs.hint	subs	+stdout: Try 'batt subs --help' for help.
+subs.hint	subs	-stdout: Try 'catt subs --help' for help.
+subs_off	media_messages	-      "sessionId":"<sid>",

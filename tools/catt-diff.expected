@@ -249,6 +249,32 @@ add_play_next	add_play_next	-stderr: Error: This action is not supported by the 
 remove	remove	+stderr: Error: This url is not in the queue.
 remove	remove	+stdout: Removing video id "clip" from the queue.
 remove	remove	-stderr: Error: This action is not supported by the default controller.
+remove.added	remove	+      "contentType":"video/mp4",
+remove.added	remove	+      "customData":{"batt_source":"http://<fake>/clip.mp4"},
+remove.added	remove	+      "media":{"contentId":"http://<fake>/clip.mp4",
+remove.added	remove	+      "mediaSessionId":1,
+remove.added	remove	+      "mediaSessionId":1,
+remove.added	remove	+      "metadata":{"metadataType":0,
+remove.added	remove	+      "payload":{"itemIds":[3],
+remove.added	remove	+      "payload":{"items":[{"autoplay":true,
+remove.added	remove	+      "requestId":"<n>",
+remove.added	remove	+      "requestId":"<n>",
+remove.added	remove	+      "streamType":"BUFFERED"}}],
+remove.added	remove	+      "title":"clip"},
+remove.added	remove	+      "to":"<tid>"}
+remove.added	remove	+      "to":"<tid>"}
+remove.added	remove	+      "type":"QUEUE_INSERT"},
+remove.added	remove	+      "type":"QUEUE_REMOVE"},
+remove.added	remove	+exit 0
+remove.added	remove	+exit 0
+remove.added	remove	+sent: {"ns":"urn:x-cast:com.google.cast.media",
+remove.added	remove	+sent: {"ns":"urn:x-cast:com.google.cast.media",
+remove.added	remove	+stdout: Adding video id "clip" to the queue.
+remove.added	remove	+stdout: Removing video id "clip" from the queue.
+remove.added	remove	-exit 1
+remove.added	remove	-exit 1
+remove.added	remove	-stderr: Error: This action is not supported by the default controller.
+remove.added	remove	-stderr: Error: This action is not supported by the default controller.
 clear	clear	+      "mediaSessionId":1,
 clear	clear	+      "payload":{"itemIds":[1,2],
 clear	clear	+      "requestId":"<n>",
@@ -340,6 +366,13 @@ load_failed	media_messages	-      "customData":{},
 load_failed	media_messages	-      "streamType":null},
 load_failed	load_failed	-stderr: Error: Waiting for the media session to become active timed out after 30 seconds.
 load_failed	ip_device_name	-stdout: Playing "refused" on "Fake TV"...
+load_failed.later	media_messages	+      "streamType":"BUFFERED"},
+load_failed.later	load_failed	+stderr: Error: Chromecast failed to load media (error code 104). The media format or codec may not be supported by this device.
+load_failed.later	ip_device_name	+stdout: Playing "broken" on "127.0.0.2"...
+load_failed.later	media_messages	-      "customData":{},
+load_failed.later	media_messages	-      "streamType":null},
+load_failed.later	load_failed	-stderr: Error: Chromecast failed to load media (error code 104). The media format or codec may not be supported by this device..
+load_failed.later	ip_device_name	-stdout: Playing "broken" on "Fake TV"...
 webp_type	webp_type	+      "contentType":"image/webp",
 webp_type	media_messages	+      "streamType":"BUFFERED"},
 webp_type	ip_device_name	+stdout: Showing "photo" on "127.0.0.2"...

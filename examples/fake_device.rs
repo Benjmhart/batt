@@ -12,8 +12,9 @@
 //! is one JSON line in the log, in order, `unhandled: true` when the fake does not know it.
 //! `--normalize` replaces request, session and transport ids by `<n>`, `<sid>` and `<tid>`. A
 //! `LOAD` is answered `PLAYING`; then, as a device does, the fake GETs the content and the
-//! text tracks (loopback URLs only), one `fetch` line each; `/refused.mp4` gets `LOAD_FAILED`. `--play-for` ends the media that long
-//! after those fetches. Positions do not move, so two runs give the same output.
+//! text tracks (loopback URLs only), one `fetch` line each. `/refused.mp4` gets `LOAD_FAILED`; `/broken.mp4` does after it
+//! was `BUFFERING`. `--play-for` ends the media that long after those fetches (meant for one
+//! `LOAD` a run). Positions do not move, so two runs give the same output.
 //!
 //! The listener is its own, not `tests/support`'s: that one binds an ephemeral port on 127.0.0.1,
 //! panics on a silent client and leaves connection and heartbeat messages out of its record.
@@ -44,6 +45,8 @@ const NAME: &str = "Fake TV";
 const UDN: &str = "0f5a1c1e-0000-4000-8000-00000000fa4e";
 /// A `LOAD` of this file is refused with `LOAD_FAILED`.
 const REFUSED: &str = "/refused.mp4";
+/// A `LOAD` of this file is accepted, and fails a moment later.
+const BROKEN: &str = "/broken.mp4";
 /// How long an HTTP peer has to send a request or answer a fetch.
 const HTTP_WAIT: Duration = Duration::from_secs(5);
 
@@ -93,6 +96,8 @@ enum Then {
     Unhandled,
     /// DashCast has finished starting.
     Ready,
+    /// The media that was loading failed.
+    Broken,
     /// Fetch these URLs, then maybe end the media.
     Fetch(Vec<String>),
 }
@@ -242,6 +247,8 @@ impl Tv {
     fn answer_media(&mut self, kind: &str, v: &Value) -> (Option<Value>, Then) {
         let id = &v["requestId"];
         let mut then = Then::Nothing;
+        let loads =
+            |file: &str| (v["media"]["contentId"].as_str()).is_some_and(|u| u.ends_with(file));
         let mut set = |key: &str, to: Value| {
             if let Some(media) = &mut self.media {
                 media[key] = to;
@@ -259,11 +266,8 @@ impl Tv {
             }
             "EDIT_TRACKS_INFO" => set("activeTrackIds", v["activeTrackIds"].clone()),
             "STOP" => self.media = None,
-            "LOAD" if (v["media"]["contentId"].as_str()).is_some_and(|u| u.ends_with(REFUSED)) => {
-                let reply = json!({ "type": "LOAD_FAILED", "requestId": id, "itemId": 1,
-                    "detailedErrorCode": 104 });
-                return (Some(reply), then);
-            }
+            "LOAD" if !v["media"].is_object() => return (None, Then::Unhandled),
+            "LOAD" if loads(REFUSED) => return (Some(load_failed(id)), then),
             "LOAD" => {
                 let mut media = v["media"].clone();
                 if media["streamType"] != "LIVE" && media["duration"].is_null() {
@@ -279,6 +283,12 @@ impl Tv {
                 self.media = Some(json!({ "mediaSessionId": 1, "playerState": "PLAYING",
                     "currentTime": at, "playbackRate": 1, "supportedMediaCommands": 12303,
                     "currentItemId": 1, "media": media }));
+                if loads(BROKEN) {
+                    then = Then::Broken;
+                    if let Some(media) = &mut self.media {
+                        media["playerState"] = "BUFFERING".into();
+                    }
+                }
             }
             "QUEUE_GET_ITEM_IDS" => {
                 let ids: Vec<&Value> = self.queue.iter().map(|i| &i["itemId"]).collect();
@@ -294,11 +304,18 @@ impl Tv {
                 return (Some(reply), then);
             }
             "QUEUE_INSERT" => {
-                for item in v["items"].as_array().into_iter().flatten() {
-                    let mut item = item.clone();
-                    item["itemId"] = (self.queue.len() + 1).into();
-                    self.queue.push(item);
+                let mut items = v["items"].as_array().cloned().unwrap_or_default();
+                if !items.iter().all(Value::is_object) {
+                    return (None, Then::Unhandled);
                 }
+                let ids = self.queue.iter().filter_map(|i| i["itemId"].as_i64());
+                let next = ids.max().unwrap_or_default() + 1;
+                for (id, item) in (next..).zip(&mut items) {
+                    item["itemId"] = id.into();
+                }
+                let before = (self.queue.iter()).position(|i| i["itemId"] == v["insertBefore"]);
+                let at = before.unwrap_or(self.queue.len());
+                self.queue.splice(at..at, items);
             }
             "QUEUE_REMOVE" => {
                 let gone = v["itemIds"].as_array().cloned().unwrap_or_default();
@@ -308,6 +325,10 @@ impl Tv {
         }
         (Some(self.media_status(id)), then)
     }
+}
+
+fn load_failed(id: &Value) -> Value {
+    json!({ "type": "LOAD_FAILED", "requestId": id, "itemId": 1, "detailedErrorCode": 104 })
 }
 
 struct Device {
@@ -399,6 +420,11 @@ async fn serve_cast(tcp: TcpStream, tls: TlsAcceptor, device: Arc<Device>) {
                 };
                 send(&w, RECEIVER, &m.source_id, NS_RECEIVER, &status).await;
             }
+            Then::Broken => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let failed = load_failed(&v["requestId"]);
+                send(&w, &m.destination_id, &m.source_id, NS_MEDIA, &failed).await;
+            }
             // beside the connection: the sender goes on talking meanwhile
             Then::Fetch(urls) => {
                 tokio::spawn(async move {
@@ -427,9 +453,12 @@ async fn serve_cast(tcp: TcpStream, tls: TlsAcceptor, device: Arc<Device>) {
 async fn fetch(device: &Device, url: &str) {
     let rest = url.strip_prefix("http://").unwrap_or_default();
     let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let Some(addr) = (host.parse::<SocketAddr>().ok()).filter(|a| a.ip().is_loopback()) else {
+    let Ok(addr) = host.parse::<SocketAddr>() else {
         return;
     };
+    if !addr.ip().is_loopback() {
+        return device.log(json!({ "fetch": url, "error": "not a loopback address" }));
+    }
     let get = async {
         let mut tcp = TcpStream::connect(addr).await?;
         let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
@@ -471,7 +500,7 @@ fn page(path: &str) -> Option<(&'static str, String)> {
                 "capabilities": { "display_supported": true, "multizone_supported": true } } });
             ("application/json", info.to_string())
         }
-        "/clip.mp4" | "/next.mp4" | "/my%20clip.mp4" | REFUSED => {
+        "/clip.mp4" | "/next.mp4" | "/my%20clip.mp4" | REFUSED | BROKEN => {
             ("video/mp4", "not really a film".into())
         }
         "/photo.png" => ("image/png", "not really a photo".into()),

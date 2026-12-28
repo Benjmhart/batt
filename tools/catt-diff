@@ -13,7 +13,8 @@
 # A difference passes only when tools/catt-diff.expected lists that very line for that case;
 # a listed line that no longer appears fails too. Exit 0: as expected. 1: not. 2: cannot run.
 # Every command names the fake's address with -d, so neither tool ever scans the network, and both
-# get a temporary XDG_CONFIG_HOME (Linux only: macOS ignores it). BATT= and FAKE_DEVICE= name built binaries (else cargo builds).
+# get a temporary HOME and XDG_CONFIG_HOME (Linux only: macOS ignores the latter). batt uses the
+# yt-dlp on PATH. BATT= and FAKE_DEVICE= name built binaries (else cargo builds).
 
 set -u
 
@@ -22,14 +23,17 @@ die() {
     exit 2
 }
 
-[ "${CI:-}" != true ] || die "manual only, not for CI"
+[ -z "${CI:-}" ] || die "manual only, not for CI"
 # on macOS both tools would write the user's own ~/Library/Application Support/catt
 [ "$(uname)" = Linux ] || die "Linux only"
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY # the fake is on loopback
+unset ${!BATT_@} # batt's test seams
+command -v yt-dlp >/dev/null || die "needs yt-dlp on PATH, for batt"
 
 here=$(cd "$(dirname "$0")" && pwd) || exit 2
 if command -v uvx >/dev/null; then
-    catt=(uvx catt==0.13.3)
+    # the libraries that the expected lines were seen with
+    catt=(uvx --with pychromecast==14.1.1 --with yt-dlp==2026.12.12 catt==0.13.3)
 elif command -v catt >/dev/null; then
     catt=(catt)
 else
@@ -67,6 +71,15 @@ if [ -z "${BATT:-}" ] || [ -z "${FAKE_DEVICE:-}" ]; then
 fi
 # the commands run in another folder
 BATT=$(realpath "$BATT") && FAKE_DEVICE=$(realpath "$FAKE_DEVICE") || exit 2
+[ -x "$BATT" ] && [ -x "$FAKE_DEVICE" ] || die "BATT or FAKE_DEVICE is not a program"
+
+# The user's own yt-dlp options (~/.yt-dlp, ~/yt-dlp.conf) must not count; uv keeps its downloads.
+if command -v uv >/dev/null; then
+    UV_CACHE_DIR=$(uv cache dir) UV_PYTHON_INSTALL_DIR=$(uv python dir)
+    export UV_CACHE_DIR UV_PYTHON_INSTALL_DIR
+fi
+export HOME=$tmp/home
+mkdir "$HOME" || exit 2
 
 # start_fake ARG...: a fresh fake, listening once this returns.
 start_fake() {
@@ -92,9 +105,9 @@ normalize() {
 }
 
 # transcript NAME SCENARIO OPTIONS STDIN STEPS COMMAND...: runs the steps (separated by ` && `)
-# with one tool, and writes what it did to $tmp/NAME. Fails when a step timed out.
+# with one tool, and writes what it did to $tmp/NAME. Fails, saying why, when that proves nothing.
 transcript() {
-    local name=$1 scenario=$2 options=$3 stdin=$4 steps=$5 code timed_out=0 step args
+    local name=$1 scenario=$2 options=$3 stdin=$4 steps=$5 code wrong=0 step args
     shift 5
     local work=$tmp/work
     rm -rf "$work"
@@ -102,6 +115,8 @@ transcript() {
     echo 'not really a film' | tee "$work/film.mp4" >"$work/bare.mp4"
     echo 'not really a photo' >"$work/photo.png"
     printf '1\n00:00:01,000 --> 00:00:02,500\nHello\n' >"$work/film.srt"
+    local offline=no
+    [ "$options" != --offline ] || offline=yes options=
     # shellcheck disable=SC2086 # the options are words
     start_fake --scenario "$scenario" $options
     : >"$tmp/$name"
@@ -118,7 +133,10 @@ transcript() {
         wait "$tool_pid"
         code=$?
         tool_pid=
-        [ "$code" -ne 124 ] && [ "$code" -ne 137 ] || timed_out=1
+        if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
+            echo "$name ran into the $limit s limit"
+            wrong=1
+        fi
         {
             echo "exit $code"
             sed 's/^/stdout: /' "$tmp/out"
@@ -126,12 +144,27 @@ transcript() {
         } >>"$tmp/$name"
     done
     sleep 0.3 # the fake's last fetches
+    if ! kill -0 "$fake_pid" 2>/dev/null || [ -s "$tmp/fake.err" ]; then
+        echo "the fake device failed under $name: $(cat "$tmp/fake.err")"
+        wrong=1
+    fi
     stop_fake
+    if grep '"unhandled":true' "$tmp/log"; then
+        echo "the fake device does not know this message of $name"
+        wrong=1
+    fi
+    # two tools that both failed before the device do the same: only a case that says so may
+    if [ ! -s "$tmp/log" ] && [ "$offline" = no ]; then
+        echo "$name sent the fake device no Cast message (--offline in the cases file allows it)"
+        wrong=1
+    fi
     # Reads and keep-alive are left out: how often each tool asks is its own business. One JSON key
     # a line; 5.0 is 5 (one JSON number). A JSON file's keys are sorted: their order means nothing.
+    # Fetches come last: the fake makes them beside the connection.
+    grep '"fetch":' "$tmp/log" >"$tmp/fetches"
     {
-        grep -vE '"ns":"[^"]*\.tp\.(connection|heartbeat)"|"type":"(GET_STATUS|QUEUE_GET_ITEM_IDS|QUEUE_GET_ITEMS)"' \
-            "$tmp/log" | sed -E -e 's/^/sent: /' -e 's/(:-?[0-9]+)\.0([,}])/\1\2/g' -e 's/,"/,\n      "/g'
+        grep -v '"fetch":' "$tmp/log" | cat - "$tmp/fetches" | grep -vE '"ns":"[^"]*\.tp\.(connection|heartbeat)"|"type":"(GET_STATUS|QUEUE_GET_ITEM_IDS|QUEUE_GET_ITEMS)"' \
+            | sed -E -e 's/^/sent: /' -e 's/(:-?[0-9]+)\.0([,}])/\1\2/g' -e 's/,"/,\n      "/g'
         (cd "$work" && find config ./*.json -type f 2>/dev/null | sort |
             while read -r f; do
                 case $f in
@@ -141,11 +174,11 @@ transcript() {
             done)
     } >>"$tmp/$name"
     normalize <"$tmp/$name" >"$tmp/$name.n" && mv "$tmp/$name.n" "$tmp/$name"
-    [ "$timed_out" -eq 0 ]
+    [ "$wrong" -eq 0 ]
 }
 
 # The first run may download catt.
-version=$(timeout 300 "${catt[@]}" --version) || die "catt does not run"
+version=$(timeout --foreground 300 "${catt[@]}" --version) || die "catt does not run"
 [[ $version == "catt v0.13.3,"* ]] || die "needs catt 0.13.3, this is $version"
 echo "$version against $("$BATT" --version)"
 
@@ -161,8 +194,12 @@ if [ "${1:-}" = --self-check ]; then
     exit 0
 fi
 
+for id in "$@"; do
+    grep -q "^$id|" "$here/catt-diff.cases" || die "no case $id"
+done
+
 ran=0 failed=0 differing=0 lines=0
-while IFS='|' read -r -u 3 id scenario options stdin steps; do
+while IFS='|' read -r -u 3 id scenario options stdin steps || [ -n "$id" ]; do
     case $id in '' | '#'*) continue ;; esac
     if [ $# -gt 0 ]; then
         case " $* " in *" $id "*) ;; *) continue ;; esac
@@ -172,12 +209,12 @@ while IFS='|' read -r -u 3 id scenario options stdin steps; do
     # catt serves a file on a port it picks blindly from 45000-46999: try again when it was taken
     if grep -q 'Address already in use' "$tmp/catt"; then
         echo "$id: catt's random port was taken, running it again"
+        bad=0
         transcript catt "$scenario" "$options" "$stdin" "$steps" "${catt[@]}" || bad=1
     fi
     transcript batt "$scenario" "$options" "$stdin" "$steps" "$BATT" || bad=1
-    [ "$bad" -eq 0 ] || echo "$id: a command ran into the $limit s limit"
     diff -U0 "$tmp/catt" "$tmp/batt" | tail -n +3 | grep '^[-+]' | LC_ALL=C sort >"$tmp/got"
-    awk -F '\t' -v id="$id" '$1 == id { print $3 }' "$here/catt-diff.expected" | LC_ALL=C sort >"$tmp/want"
+    awk -F '\t' -v id="$id" '$1 == id { sub(/^[^\t]*\t[^\t]*\t/, ""); print }' "$here/catt-diff.expected" | LC_ALL=C sort >"$tmp/want"
     [ ! -s "$tmp/got" ] || differing=$((differing + 1))
     lines=$((lines + $(LC_ALL=C comm -12 "$tmp/got" "$tmp/want" | wc -l)))
     if ! cmp -s "$tmp/got" "$tmp/want"; then
@@ -196,6 +233,6 @@ while IFS='|' read -r -u 3 id scenario options stdin steps; do
     fi
 done 3<"$here/catt-diff.cases"
 
-[ $# -eq 0 ] || [ "$ran" -eq $# ] || die "$ran of the $# cases named exist"
+[ "$ran" -gt 0 ] || die "no case ran"
 echo "$ran cases, $differing with a difference ($lines expected lines), $failed failed"
 [ "$failed" -eq 0 ]

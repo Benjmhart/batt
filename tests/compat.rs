@@ -248,7 +248,8 @@ fn catt_diff_names_rows() {
         cases.push(fields[0]);
     }
     for line in lines(include_str!("../tools/catt-diff.expected")) {
-        let fields: Vec<&str> = line.split('\t').collect();
+        // the line itself may hold tabs
+        let fields: Vec<&str> = line.splitn(3, '\t').collect();
         assert_eq!(fields.len(), 3, "{line}");
         assert!(cases.contains(&fields[0]), "{line}");
         assert!(status(fields[1]).starts_with("deviation: "), "{line}");
@@ -311,14 +312,16 @@ impl Run {
 async fn device(state: DmrState) -> Tv {
     let home = tempfile::tempdir().unwrap();
     for (name, text) in [
-        ("yt-dlp", include_str!("fixtures/yt-dlp")),
         ("video.json", include_str!("fixtures/video.json")),
         ("playlist.json", include_str!("fixtures/playlist.json")),
     ] {
         std::fs::write(home.path().join(name), text).unwrap();
     }
-    let run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    std::fs::set_permissions(home.path().join("yt-dlp"), run).unwrap();
+    // a link, not a copy: while this process holds a file open for writing, a child that another
+    // test starts does too, and running the file then fails with "Text file busy". (cargo runs
+    // tests in the package's folder; the compiled-in one may be another job's, long gone)
+    let stub = std::fs::canonicalize("tests/fixtures/yt-dlp").unwrap();
+    std::os::unix::fs::symlink(stub, home.path().join("yt-dlp")).unwrap();
     Tv {
         dmr: FakeDmr::start(state).await,
         home,
@@ -508,6 +511,9 @@ async fn opt_device() {
         "subs -l",
         "volume 5",
         "volumemute",
+        "add -n http://h/clip.mp4",
+        "cast -r http://h/clip.mp4",
+        "cast -n http://h/clip.mp4",
     ] {
         let args: Vec<&str> = args.split(' ').collect();
         let r = tv.batt_with(&args, &[("BATT_CAST_PORT", "1")], "");
@@ -541,6 +547,7 @@ fn opt_help() {
 #[test]
 fn opt_version() {
     let line = plain(&["--version"]);
+    assert_eq!((line.code, line.stderr.as_str()), (0, ""));
     let version = concat!("batt v", env!("CARGO_PKG_VERSION"), ", ");
     assert!(line.stdout.starts_with(version), "{}", line.stdout);
     assert!(line.stdout.ends_with(".\n") && line.stdout.lines().count() == 1);
@@ -777,6 +784,19 @@ async fn cast_random_play() {
     assert_eq!((r.code, r.stderr.as_str()), (0, warning));
     let first = "\n--\nhttps://site.invalid/watch?v=e0\n";
     assert!(tv.ytdlp().ends_with(first), "{}", tv.ytdlp());
+    // at random when the test does not choose: 30 runs that all take the same of the three
+    // entries are no accident
+    let mut picked = std::collections::BTreeSet::new();
+    for _ in 0..30 {
+        std::fs::remove_file(tv.home.path().join("stub.log.count")).unwrap();
+        let r = tv.batt_with(&["cast", "-r", SITE], &env[..2], "").await;
+        r.ok(&casting(SITE, "A Video"));
+        picked.insert(tv.ytdlp().lines().last().unwrap().to_owned());
+        if picked.len() > 1 {
+            break;
+        }
+    }
+    assert!(picked.len() > 1, "always {picked:?}");
 }
 
 #[tokio::test]
@@ -1061,6 +1081,8 @@ async fn remove() {
     let r = tv.batt(&["remove", "http://h/other.mp4"]).await;
     let none = "Error: This url is not in the queue.\n";
     assert_eq!((r.code, r.stderr.as_str()), (1, none));
+    // said before it is looked for, as catt does
+    assert_eq!(r.stdout, "Removing video id \"other\" from the queue.\n");
     assert_eq!(r.sent, Vec::<Value>::new());
     let r = tv.batt(&["remove", "clip.mp4"]).await;
     r.error("Local file not allowed as argument to this command");
@@ -1238,6 +1260,17 @@ async fn status() {
     let tv = device(DmrState::default()).await;
     let r = tv.batt(&["status"]).await;
     r.ok("Volume: 0\nVolume muted: False\n");
+    // what only `extendedStatus` describes: no title here, though `info` has it
+    let tv = device(dmr_state(extended())).await;
+    let r = tv.batt(&["status"]).await;
+    r.ok("Volume: 50\nVolume muted: False\n");
+}
+
+/// The film, described only in `extendedStatus`.
+fn extended() -> Value {
+    let mut now = film("PLAYING");
+    now["extendedStatus"] = json!({ "media": now["media"].take() });
+    now
 }
 
 #[tokio::test]
@@ -1253,6 +1286,7 @@ async fn info() {
         "volume_level: 0.5",
         "volume_muted: False",
         "app_id: CC1AD845",
+        "is_stand_by: None", // the device does not say; catt: True
         "media_metadata: {\"title\":\"Big\"}", // JSON, where catt prints Python's form
     ] {
         assert!(r.stdout.lines().any(|l| l == line), "{line}: {}", r.stdout);
@@ -1290,6 +1324,22 @@ async fn info() {
             "icon_url",
         ]
     );
+    let lines = async |state: DmrState, want: &[&str]| {
+        let r = device(state).await.batt(&["info"]).await;
+        for line in want {
+            assert!(r.stdout.lines().any(|l| l == *line), "{line}: {}", r.stdout);
+        }
+    };
+    lines(dmr_state(extended()), &["content_id: http://h/a.mp4"]).await;
+    // a whole volume is still a fraction; an app without its ids is none
+    let mut nameless = app(DMR, "s-1", "t-1", &[NS_MEDIA]);
+    nameless.as_object_mut().unwrap().remove("transportId");
+    let state = DmrState {
+        apps: vec![nameless],
+        volume_level: 1.0,
+        ..DmrState::default()
+    };
+    lines(state, &["volume_level: 1.0", "app_id: None"]).await;
     let r = tv.batt_with(&["info"], &[("BATT_CAST_PORT", "1")], "");
     r.await.error("No device found at 127.0.0.1");
 }
@@ -1367,14 +1417,20 @@ fn scan_json() {
 
 #[tokio::test]
 async fn save() {
-    let tv = playing().await;
-    let out = format!("{FILM_STATUS}Saving...\n");
+    let mut now = film("PLAYING");
+    now["media"]["metadata"]["trackNumber"] = 4.into();
+    let tv = device(dmr_state(now)).await;
+    let shown = FILM_STATUS.replace("Title: Big\n", "Title: Big\nTrack: 4\n");
+    let out = format!("{shown}Saving...\n");
     tv.batt(&["save"]).await.ok(&out);
     let state: Value = serde_json::from_str(&tv.read("catt/state.json")).unwrap();
     let saved = &state["127.0.0.1"];
     assert_eq!(saved["controller"], "default");
-    assert_eq!(saved["data"]["content_id"], "http://h/a.mp4");
-    assert_eq!(saved["data"]["current_time"], 50.0);
+    let data = json!({ "album_name": null, "artist": null, "content_id": "http://h/a.mp4",
+        "current_time": 50.0, "duration": 600.0, "episode": null, "player_state": "PLAYING",
+        "progress": 8, "remaining": 550.0, "season": null, "series_title": null, "thumb": null,
+        "title": "Big", "track": 4, "volume_level": "50", "volume_muted": false });
+    assert_eq!(saved["data"], data);
     // a PATH: another key, and a question before it is overwritten
     tv.batt(&["save", "s.json"]).await.ok(&out);
     let state: Value = serde_json::from_str(&tv.read("s.json")).unwrap();
@@ -1383,7 +1439,7 @@ async fn save() {
     assert_eq!((r.code, r.stderr.as_str()), (1, "Aborted!\n"));
     let asked = "File already exists. Overwrite? [y/N]: ";
     let r = tv.batt_with(&["save", "s.json"], &[], "y\n").await;
-    r.ok(&format!("{FILM_STATUS}{asked}Saving...\n"));
+    r.ok(&format!("{shown}{asked}Saving...\n"));
     let r = tv.batt(&["save", "no/s.json"]).await;
     r.error("The specified path is invalid");
     // an existing file that cannot be written: exit 1, where catt exits 2
@@ -1421,6 +1477,14 @@ async fn restore() {
         // the saved image is not sent
         assert!(!load(&sent).to_string().contains("a.jpg"), "{sent:?}");
     }
+    // refused by the device: at once, with what catt says after its 30 s
+    tv.dmr.state().load_fails = Some(104);
+    let r = tv.batt(&["restore", "s.json"]).await;
+    let refused =
+        "Error: Waiting for the media session to become active timed out after 30 seconds.\n";
+    assert_eq!((r.code, r.stderr.as_str()), (1, refused));
+    load(&r.sent);
+    tv.dmr.state().load_fails = None;
     tv.write("bad.json", "{}");
     let r = tv.batt(&["restore", "bad.json"]).await;
     r.error("The chosen file is not a valid save file");
@@ -1521,6 +1585,8 @@ async fn del_alias() {
 
 // Differences that no one flag has
 
+const NOT_UTF8: &str = "error: invalid UTF-8 was detected in one or more arguments";
+
 #[tokio::test]
 async fn non_utf8_arguments() {
     let tv = loads(&["PLAYING", "IDLE"]).await;
@@ -1530,19 +1596,23 @@ async fn non_utf8_arguments() {
         tv.run(&all, &[], "").await
     };
     // text: a usage error
-    let text: [&[&[u8]]; 6] = [
+    let text: [&[&[u8]]; 5] = [
         &[b"set_alias", b"caf\xe9"],
         &[b"cast", b"http://h/a.mp4", b"-l", b"caf\xe9"],
         &[b"cast_site", b"http://h/caf\xe9"],
         &[b"add", b"http://h/caf\xe9"],
         &[b"remove", b"http://h/caf\xe9"],
-        &[b"-d", b"caf\xe9", b"pause"],
     ];
     for args in text {
         let r = run(args).await;
         assert_eq!((r.code, r.stdout.as_str()), (2, ""), "{args:?}");
-        assert!(r.stderr.starts_with("error: "), "{args:?}: {}", r.stderr);
+        assert!(r.stderr.starts_with(NOT_UTF8), "{args:?}: {}", r.stderr);
     }
+    // one -d only: a second is an error of its own
+    let args = [&b"-d"[..], b"caf\xe9", b"pause"].map(OsStr::from_bytes);
+    let r = tv.run(&args, &[], "").await;
+    assert_eq!((r.code, r.stdout.as_str()), (2, ""));
+    assert!(r.stderr.starts_with(NOT_UTF8), "{}", r.stderr);
     // file names: taken as they are, so found
     let file = |name: &[u8]| tv.home.path().join(OsStr::from_bytes(name));
     std::fs::write(file(b"caf\xe9.mp4"), "film").unwrap();
@@ -1581,13 +1651,17 @@ async fn media_messages() {
 async fn local_file_server() {
     let tv = loads(&["PLAYING", "IDLE"]).await;
     tv.write("clip.mp4", "film");
+    tv.write("clip.vtt", "WEBVTT\n");
     let mut paths = Vec::new();
     for _ in 0..2 {
         let r = tv.batt(&["cast", "clip.mp4"]).await;
         // no request log on stderr
         assert_eq!((r.code, r.stderr.as_str()), (0, ""));
         let url = load(&r.sent)["media"]["contentId"].as_str().unwrap();
-        let (_, path) = http::split(url);
+        let (server, path) = http::split(url);
+        // the subtitles come from the same server
+        let subs = &load(&r.sent)["media"]["tracks"][0]["trackContentId"];
+        assert_eq!(http::split(subs.as_str().unwrap()).0, server);
         let random = path[1..].bytes().all(|b| b.is_ascii_hexdigit());
         assert!(random && path.len() == 17, "{path}");
         paths.push(path.to_owned());
@@ -1603,6 +1677,7 @@ async fn image_never_fetched() {
     let failed = "Error: Playback of local file has failed.\n";
     assert_eq!((r.code, r.stderr.as_str()), (1, failed));
     assert!(r.stdout.contains("Showing \"a\" on"), "{}", r.stdout);
+    assert_eq!(load(&r.sent)["media"]["contentType"], "image/png");
 }
 
 #[tokio::test]
@@ -1616,6 +1691,13 @@ async fn load_failed() {
     let r = tv.batt(&["cast", URL]).await;
     let failed = "Error: Chromecast failed to load media (error code 104). \
                   The media format or codec may not be supported by this device.\n";
+    assert_eq!((r.code, r.stderr.as_str()), (1, failed));
+    assert_eq!(load(&r.sent)["media"]["contentId"], URL);
+    // after the LOAD was accepted and is BUFFERING
+    let (cast, http, _) = standalone(tv.home.path(), "idle").await;
+    let url = format!("http://{http}/broken.mp4");
+    let env = [("BATT_CAST_PORT", cast.rsplit_once(':').unwrap().1)];
+    let r = tv.batt_with(&["cast", "-b", &url], &env, "").await;
     assert_eq!((r.code, r.stderr.as_str()), (1, failed));
 }
 
@@ -1728,6 +1810,30 @@ async fn standalone_fake_speaks_both_protocols() {
     let unknown: Vec<&Value> = lines.iter().filter(|l| l["unhandled"] == true).collect();
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0]["ns"], "urn:x-cast:nosuch");
+
+    // a refused LOAD; it never reaches out (192.0.2.1 is nobody's)
+    let mut req = req;
+    req.content_id = format!("http://{http}/refused.mp4");
+    let e = client.load(&app, &req).await.unwrap_err().to_string();
+    assert!(e.contains("LOAD_FAILED"), "{e}");
+    req.content_id = "http://192.0.2.1:80/clip.mp4".into();
+    let status = client.load(&app, &req).await.unwrap().unwrap();
+    let lines = logged(&log, "not a loopback address").await;
+    let refused = lines.iter().find(|l| l["error"].is_string()).unwrap();
+    assert_eq!(refused["fetch"], req.content_id.as_str());
+    // queue ids are never given twice, and `insertBefore` is a place
+    let id = status.media_session_id;
+    let item = |name: &str| json!({ "media": { "contentId": name } });
+    let two = [item("b"), item("c")];
+    client.queue_insert(&app, id, &two, None).await.unwrap();
+    client.queue_remove(&app, id, &[2]).await.unwrap();
+    let first = [item("a")];
+    client
+        .queue_insert(&app, id, &first, Some(3))
+        .await
+        .unwrap();
+    let ids = client.queue_item_ids(&app, id).await.unwrap();
+    assert_eq!(ids, [1, 4, 3]);
 
     // every scenario, a wrong one, a taken port, an address on the network
     for (scenario, app, state) in [

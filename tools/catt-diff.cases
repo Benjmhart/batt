@@ -1,0 +1,100 @@
+# tools/catt-diff's cases: id|scenario|fake_device options|stdin|commands
+#
+# The id is the row's test in docs/catt-compat.md, plus `.variant`. Commands are separated by
+# ` && `, take no quotes, and get `-d 127.0.0.2` in front. `@` is the fake's HTTP server. The
+# folder holds film.mp4 with film.srt, bare.mp4 and photo.png. `--play-for MS` ends the media.
+# `--offline` is not the fake's: it says that catt, batt or both send no Cast message in this case.
+#
+# No case can show what `cast -n` changes (that needs a site whose page names a video and a playlist)
+# or which entry `cast -r` takes: tests/compat.rs does. No case for `image_never_fetched` (catt
+# never ends) and `restore_other_app` (catt would reach YouTube).
+cast|idle|||cast @/clip.mp4
+cast.running|playing|||cast @/clip.mp4
+cast.stdin|idle||http://127.0.0.2:8008/clip.mp4\n|cast -
+cast.local|idle|--play-for 1500||cast bare.mp4
+cast.image|idle|||cast photo.png
+cast.remote_image|idle|||cast @/photo.png
+cast.no_file|idle|--offline||cast nosuch.mp4
+cast.not_found|idle|--offline||cast @/nosuch
+cast_ytdlp_urls|idle|||cast @/feed.xml
+cast_subtitles|idle|||cast @/clip.mp4 -s @/sub.vtt
+cast_subtitles.local|idle|--play-for 1500||cast bare.mp4 -s film.srt
+cast_subtitles.remote_video|idle|||cast @/clip.mp4 -s film.srt
+cast_subtitles.no_file|idle|--offline||cast @/clip.mp4 -s nosuch.srt
+cast_subtitles.format|idle|--offline||cast @/clip.mp4 -s photo.png
+cast_subtitles.found|idle|--play-for 1500||cast film.mp4
+cast_force_default|idle|||cast -f @/clip.mp4
+cast_random_play|idle|||cast -r @/feed.xml
+cast_no_subs|idle|--play-for 1500||cast --no-subs film.mp4
+cast_no_playlist|idle|||cast -n @/clip.mp4
+cast_ytdl_option|idle|||cast -y playlist_items=2 @/two.xml
+cast_ytdl_option.direct|idle|||cast -y format=best @/clip.mp4
+cast_seek_to|idle|||cast -t 1:30 @/clip.mp4
+cast_title|idle|||cast -l Title @/clip.mp4
+cast_volume|idle|||cast -v 40 @/clip.mp4
+cast_block|idle|--play-for 1500||cast -b @/clip.mp4
+cast_stream_type|idle|||cast --stream-type live @/clip.mp4
+cast_site|idle|||cast_site http://page.invalid/
+cast_site.running|dashcast|||cast_site http://page.invalid/
+cast_site.local|idle|--offline||cast_site page.html
+add|playing|||add @/clip.mp4
+add_play_next|playing|||add -n @/clip.mp4
+remove|playing|||remove @/clip.mp4
+remove.added|playing|||add @/clip.mp4 && remove @/clip.mp4
+clear|playing|||clear
+pause|playing|||pause
+pause.idle|idle|||pause
+pause.site|dashcast|||pause
+play|paused|||play
+play_toggle|playing|||play_toggle
+play_toggle.paused|paused|||play_toggle
+stop|playing|||stop
+stop.idle|idle|||stop
+stop_force|playing|||stop -f
+rewind|playing|||rewind
+rewind.past_start|playing|||rewind 5:00
+ffwd|playing|||ffwd 1:00
+seek|playing|||seek 1:01:30
+seek.live|live|||seek 10
+skip|playing|||skip
+skip.live|live|||skip
+volume|playing|||volume 40
+volumeup|playing|||volumeup
+volumeup.max|playing|||volumeup 100
+volumedown|playing|||volumedown 5
+volumemute|playing|||volumemute
+volumemute.off|playing|||volumemute off
+status|playing|||status
+status.live|live|||status
+status.idle|idle|||status
+status.site|dashcast|||status
+info|playing|||info
+info.idle|idle|||info
+info_json|playing|||info -j
+info_json.idle|idle|||info -j
+save|playing|||save
+save.path|playing|||save out.json
+save.overwrite|playing||y\n|save out.json && save out.json
+save.keep|playing||n\n|save out.json && save out.json
+save.live|live|||save
+save.idle|idle|||save
+restore|playing|||save && restore
+restore.path|playing|||save out.json && restore out.json
+restore.none|playing|--offline||restore
+subs|playing|||subs 2
+subs.hint|playing|--offline||subs
+subs.idle|idle|||subs 2
+subs_off|playing|||subs -n
+subs_list|playing|||subs -l
+write_config|playing|--offline||write_config
+set_default|playing|--offline||set_default
+del_default|playing|--offline||set_default && del_default
+del_default.none|playing|--offline||del_default
+set_alias|playing|--offline||set_alias Den
+set_alias.again|playing|--offline||set_alias Den && set_alias Sofa
+del_alias|playing|--offline||set_alias Den && del_alias
+del_alias.none|playing|--offline||del_alias
+load_failed|idle|||cast @/refused.mp4
+load_failed.later|idle|||cast -b @/broken.mp4
+webp_type|idle|||cast @/photo.webp
+direct_url_title|idle|||cast @/my%20clip.mp4

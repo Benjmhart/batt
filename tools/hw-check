@@ -4,7 +4,10 @@
 # rest. Ctrl-C stops: the answers so far are in the log. At the end playback is stopped, and the volume is put back.
 # Why: the pretend TV of batt's tests cannot show picture, sound or subtitles. Your answers decide if batt can replace
 # catt. It never touches another TV, least of all the Master bedroom TV, and leaves your catt/batt config alone.
-# NEEDS-BEN: sit at Den TV 2 with its remote; the TV is on and nobody else uses it.
+# The TV fetches the film of the subtitle rows from this computer, and the firewall here keeps it out. So the script asks
+# for sudo at its start and adds one temporary rule: TCP from 192.168.1.68 only, to every port. It is removed when the
+# script ends, also after Ctrl-C; a reboot clears it too.
+# NEEDS-BEN: sit at Den TV 2 with its remote; the TV is on and nobody else uses it. One sudo at the start.
 
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
@@ -290,6 +293,72 @@ stop_serving() {
 }
 
 ms() { echo $((${EPOCHREALTIME//[.,]/} / 1000)); }
+
+# --- the firewall ------------------------------------------------------------------------------------------------
+# arch-bootstrap's /etc/nftables.conf drops what table `inet hostfw`, chain `input` does not accept, so the rule goes in
+# that chain, at its head: an accept in a table of its own would not overrule the drop. In the kernel only, never a file.
+
+chain=(inet hostfw input) mark=batt-hw-check opened=''
+rule=(ip saddr "$den" meta l4proto tcp accept comment "\"$mark\"") # Den TV 2 as written above, never $dev
+
+# The root helper, a systemd unit of its own: `sh -c "$helper" sh FOLDER PID UID GID CHAIN... RULE...`. It removes what an
+# earlier run left, adds the rule, waits until FOLDER/open or the script (PID) is gone, or `systemctl stop`, and removes
+# the rule, by its handle. FOLDER/added and FOLDER/removed say that it did, and are written as you, not as root.
+helper='go=1; trap "go=" TERM
+dir=$1 pid=$2 uid=$3 gid=$4; shift 4
+rules() { nft -a list chain '${chain[*]}'; }
+marked() { sed -n "s/.* comment \"'$mark'\" # handle \([0-9][0-9]*\)\$/\1/p"; }
+sweep() {
+    now=$(rules) || return 1
+    for h in $(echo "$now" | marked); do nft delete rule '${chain[*]}' handle "$h"; done
+    now=$(rules) && [ -z "$(echo "$now" | marked)" ]
+}
+tell() { setpriv --reuid="$uid" --regid="$gid" --clear-groups touch "$dir/$1" || :; }
+sweep && nft insert rule "$@" || exit 1
+tell added
+while [ "$go" ] && [ -e "$dir/open" ] && kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+sweep || exit 1
+tell removed'
+# The same by hand: it looks the rule up when it runs, as a reload of the firewall gives the handles to other rules.
+by_hand="sudo sh -c 'nft -a list chain ${chain[*]} | sed -n \"s/.*$mark.* handle /delete rule ${chain[*]} handle /p\" | nft -f -'"
+
+# needs_firewall: only for Den TV 2 (a rehearsal prints the commands), and only when a row serves a film from here.
+needs_firewall() { [[ -n $rehearse || $dev == "$den" ]] && [[ " ${only[*]}" == *" cast_subtitles"* || " ${only[*]}" == *" subs"* ]]; }
+
+# helper_did WHAT: waits, 10 s at most, until the helper says so.
+helper_did() {
+    local _
+    for _ in {1..40}; do
+        [[ ! -e $tmp/$1 ]] || return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+# open_firewall: the helper is outside this terminal, as sudo's ticket belongs to the terminal: after a closed window the
+# script itself has no root. KillMode: a stop reaches the helper only, not the nft it runs.
+open_firewall() {
+    local unit=$mark-$$
+    step "🔓 Firewall: every TCP port of this computer is open to $den (Den TV 2 only) until this script ends"
+    : >"$tmp/open"
+    sudo systemd-run --quiet --expand-environment=no --unit="$unit" -p KillMode=mixed --description="the firewall rule of batt's hw-check" \
+        sh -c "$helper" sh "$tmp" $$ "$UID" "$(id -g)" "${chain[@]}" "${rule[@]}" || fail "the firewall rule was not added"
+    opened=$unit
+    sudo -k # no root is needed from here on, least of all by batt
+    [[ -n $rehearse ]] || helper_did added || fail "the firewall rule was not added: journalctl -u $unit"
+    note "${rule[*]}"
+}
+close_firewall() {
+    [[ -n $opened ]] || return 0
+    rm -f "$tmp/open"
+    if [[ -n $rehearse ]]; then
+        note "[rehearsal] the helper would remove the firewall rule now"
+    elif helper_did removed; then
+        ok "🔒 the firewall rule is removed"
+    else
+        attn "the FIREWALL RULE may still be there (every TCP port open to $den). This removes it: $by_hand"
+    fi
+}
 
 # --- the rows ----------------------------------------------------------------------------------------------------
 
@@ -619,6 +688,7 @@ leave() { # once: at the end of the run, or from the EXIT trap
     [[ -z $gone ]] || return 0
     gone=1
     trap '' INT HUP TERM # the results and the clean-up are not interrupted; every command has its limit
+    close_firewall
     if ((${#results[@]})); then
         step "The answers"
         printf '| Row | Result | Exit code | Words, measurements |\n|---|---|---|---|\n'
@@ -634,7 +704,7 @@ leave() { # once: at the end of the run, or from the EXIT trap
         batt -d "$dev" volume "$volume" || trouble "batt volume failed"
         batt -d "$dev" volumemute "$muted" || trouble "batt volumemute failed"
         see "stopped, volume $volume, muted: $muted" "($playing | not) and $(level "$volume") and .volume_muted == $muted"
-        [[ -z $problem ]] || attn "the TV is not as it was: stop it, and set volume $volume (muted: $muted) with its remote"
+        [[ -z $problem ]] || attn "${_OPS_ATTN:+$_OPS_ATTN; }the TV is not as it was: stop it, and set volume $volume (muted: $muted) with its remote"
     fi
     # for ops.sh's own end: herdr finds its socket, and so your agent, through this folder
     if [[ -n $xdg ]]; then export XDG_CONFIG_HOME=$xdg; else unset XDG_CONFIG_HOME; fi
@@ -691,6 +761,101 @@ confirm() {
     fi
 }
 
+# firewall_check: whole runs for Den TV 2 in a terminal of their own (`script`), each ended another way. The TV, batt, root
+# and the firewall are stand-ins: programs in a folder at the head of PATH. `sudo` fails without its terminal, as a ticket.
+firewall_check() {
+    local a end pid i by_you want='insert rule inet hostfw input ip saddr 192.168.1.68 meta l4proto tcp accept comment "batt-hw-check"'
+    needs() { (dev=$1 rehearse='' only=("${@:2}") && needs_firewall); }
+    if ! needs "$den" cast subs_off || ! needs "$den" cast_subtitles; then wrong "the firewall stays closed for a subtitle row"; fi
+    if needs "$den" cast scan || needs 192.0.2.1 "${rows[@]}"; then wrong "the firewall opens for another TV, or without need"; fi
+    for end in ctrl-c window term kill normal stop stuck lost; do
+        a=$(mktemp -d)
+        mkdir "$a/bin"
+        cat >"$a/bin/sudo" <<'EOF'
+#!/bin/sh
+(: </dev/tty) 2>/dev/null || exit 1
+echo "$*" >>"$FAKE/sudo"
+case $1 in -*) exit 0 ;; esac
+exec "$@"
+EOF
+        cat >"$a/bin/nft" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$FAKE/nft"
+case "$*" in
+'insert rule '*) echo "$* # handle 7" >>"$FAKE/rules" ;;
+'-a list chain inet hostfw input') cat "$FAKE/rules" ;;
+'delete rule inet hostfw input handle '*) [ "$END $7" = 'stuck 7' ] || sed -i "/# handle $7\$/d" "$FAKE/rules" ;;
+'-f -') while read -r line; do "$0" $line; done ;;
+*) exit 1 ;;
+esac
+EOF
+        cat >"$a/bin/systemd-run" <<'EOF'
+#!/bin/sh
+while [ "$1" != sh ]; do shift; done
+echo "$6" >"$FAKE/pid"
+setsid -f sh -c 'echo $$ >"$FAKE/helper"; exec "$@"' sh "$@" </dev/null >/dev/null 2>&1 9>&-
+EOF
+        printf '#!/bin/sh\nwhile [ "${1#-}" != "$1" ]; do shift; done\nexec "$@"\n' >"$a/bin/setpriv"
+        cat >"$a/bin/batt" <<'EOF'
+#!/bin/sh
+case "$*" in
+*' info -j') cat "$FAKE/tv" ;;
+*' stop') echo '{"volume_level": 0.3, "volume_muted": false, "player_state": "IDLE"}' >"$FAKE/tv" ;;
+*' cast '*)
+    echo '{"volume_level": 0.3, "volume_muted": false, "player_state": "PLAYING", "media_metadata": {"title": "film"}}' >"$FAKE/tv"
+    exec sleep 60 ;;
+esac
+EOF
+        printf '#!/bin/sh\necho "{\\"name\\": \\"Den TV 2\\"}"\n' >"$a/bin/curl"
+        printf '#!/bin/sh\nfor f; do :; done\n: >"$f"\n' >"$a/bin/ffmpeg"
+        printf '#!/bin/sh\n' | tee "$a/bin/yt-dlp" >"$a/bin/herdr"
+        chmod +x "$a"/bin/*
+        FAKE=$a "$a/bin/batt" x stop
+        printf '%s\n' 'tcp dport 53317 accept # handle 3' 'ip saddr 192.168.1.68 accept comment "batt-hw-check" # handle 5' >"$a/rules"
+        mkfifo "$a/keys"
+        # a shell's background job ignores Ctrl-C, unless told not to
+        env --default-signal=INT,QUIT -u OPS_FROM -u OPS_REHEARSE FAKE="$a" END=$end OPS="$a" OPS_NO_TELL=1 OPS_VIA='' XDG_RUNTIME_DIR="$a" XDG_STATE_HOME="$a" \
+            PATH="$a/bin:$PATH" SHELL=/bin/sh script -qec "$(printf '%q ' "$me" --only cast_subtitles --batt "$a/bin/batt")" /dev/null \
+            <"$a/keys" >"$a/screen" 2>&1 &
+        pid=$!
+        exec 8>"$a/keys"
+        for ((i = 0; i < 150; i++)); do # y: the TV is free
+            ! grep -q 'handle 7' "$a/rules" || break
+            (printf y >&8) 2>/dev/null # a subshell: the run may have ended
+            sleep 0.2
+        done
+        grep -qxF -- "$want" "$a/nft" 2>/dev/null || wrong "$end: the firewall rule is not exactly TCP from Den TV 2"
+        ! grep -q 'handle 5' "$a/rules" || wrong "$end: the rule of an earlier run stays"
+        case $end in
+        ctrl-c) (printf '\003' >&8) 2>/dev/null ;;
+        window) kill -KILL "$pid" ;;
+        term) kill -TERM "$(<"$a/pid")" ;;
+        kill) kill -KILL "$(<"$a/pid")" ;;
+        stop) kill -TERM "$(<"$a/helper")" ;;
+        lost) kill -KILL "$(<"$a/helper")" ;;
+        esac
+        for ((i = 0; i < 150; i++)); do
+            kill -0 "$(<"$a/helper")" || kill -0 "$(<"$a/pid")" || break
+            [[ $end != @(normal|stop|stuck|lost) ]] || (printf p >&8) # the row's answer
+            sleep 0.2
+        done 2>/dev/null
+        ((i < 150)) || wrong "$end: the run goes on, or the firewall rule's helper does"
+        exec 8>&-
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        if [[ $end == @(stuck|lost) ]]; then
+            ! grep -q 'rule is removed' "$a/screen" || wrong "$end: a firewall rule that stays is called removed"
+            by_you=$(sed -n "s/.*ATTENTION.*This removes it: sudo \(sh -c '[^']*'\).*/\1/p" "$a/screen" | head -n 1)
+            [[ -n $by_you ]] || wrong "$end: a firewall rule that stays is silent"
+            FAKE=$a END='' PATH=$a/bin:$PATH bash -c "$by_you"
+        fi
+        [[ $(<"$a/rules") == 'tcp dport 53317 accept # handle 3' ]] || wrong "$end: the firewall rule stays, or another one is gone"
+        [[ $end != @(normal|stop) ]] || grep -q 'rule is removed' "$a/screen" || wrong "$end: the removed rule is not reported"
+        [[ $(tail -n 1 "$a/sudo") == -k ]] || wrong "$end: the sudo ticket stays"
+        rm -rf "$a"
+    done
+}
+
 # --self-check: nothing here talks to a TV, not even a pretend one. Each check is a subshell, with stand-ins for the
 # TV (`info`) and for batt.
 self_check() {
@@ -724,7 +889,8 @@ self_check() {
     printf '#!/bin/sh\necho "$XDG_CONFIG_HOME $*" >>%q/calls\n' "$a" >"$a/batt"
     printf '#!/bin/sh\necho ready\nexec sleep 20\n' >"$a/tv"
     printf '#!/bin/sh\necho "{\\"name\\": \\"$TV\\"}"\n' >"$a/curl"
-    chmod +x "$a/batt" "$a/tv" "$a/curl"
+    printf '#!/bin/sh\n: >%q/root\n' "$a" >"$a/sudo"
+    chmod +x "$a/batt" "$a/tv" "$a/curl" "$a/sudo"
     whole_run() {
         TV=$1 OPS=$a XDG_RUNTIME_DIR=$a XDG_CONFIG_HOME=/yours OPS_REHEARSE=1 FAKE_DEVICE=$a/tv PATH=$a:$PATH \
             "$me" --device 127.0.0.9 --batt "$a/batt" >/dev/null 2>&1 </dev/null
@@ -732,7 +898,9 @@ self_check() {
     if whole_run 'Master TV' || [[ -e $a/calls ]]; then wrong "a run goes on with a TV named Master"; fi
     whole_run 'Den TV'
     if ! grep -q 'info -j$' "$a/calls" || grep -q '^/yours' "$a/calls"; then wrong "batt runs with your config"; fi
+    [[ ! -e $a/root ]] || wrong "a rehearsal runs sudo"
     rm -rf "$a"
+    firewall_check
 
     # the rows: all there, all with commands, and measured where the TV can tell
     ((${#rows[@]} == 34)) || wrong "${#rows[@]} rows, not 34"
@@ -890,6 +1058,7 @@ banner() {
 if [[ -n $dry ]]; then
     banner ''
     tmp=/tmp/hw-check # only printed
+    ! needs_firewall || note "first, as root: nft insert rule ${chain[*]} ${rule[*]}; at the end it is removed"
     for row in "${only[@]}"; do step "$row"; run_row "$row"; done
     exit 0
 fi
@@ -908,7 +1077,7 @@ log=$(basename "$0" .sh)
 [[ -n $rehearse ]] || OPS_FROM=${OPS_FROM:-$(ops_agent_pane castiron)} # the agent that records the run
 # The log's `tee` must outlive Ctrl-C and a closed window: started while both are ignored, it ignores them too.
 trap '' INT HUP
-ops_log "$log"
+OPS_UPFRONT=0 ops_log "$log" # it would ask for sudo in every run, and before Ctrl-C works: asked below, when needed
 eval "exits=($(trap -p EXIT))" # ops.sh's own: trap -- '...' EXIT
 # shellcheck disable=SC2064,SC2154 # its text, now
 trap "rc=\$?; leave; (exit \$rc); ${exits[2]}" EXIT
@@ -921,6 +1090,10 @@ tmp=$(mktemp -d) || fail "no temporary folder"
 mkdir "$tmp/config"
 export XDG_CONFIG_HOME=$tmp/config # not your catt.cfg: no default device, no aliases
 unset "${!BATT_@}" # batt's test settings
+if needs_firewall; then
+    note "🔑 sudo, to open every TCP port of this computer to $den (Den TV 2 only) while the script runs: it fetches the subtitle film here"
+    sudo_login || fail "no sudo: nothing done. Without the subtitle rows it is not needed (--only ROW)"
+fi
 
 one_run
 if [[ -n $rehearse ]]; then
@@ -945,6 +1118,7 @@ for url in "$film" "$second" "$third"; do
     reachable "$url" || fail "$url does not answer: rows would fail for the network, not for batt. Nothing was sent to a TV"
 done
 confirm
+! needs_firewall || open_firewall # before the TV is touched: without it no row runs
 
 state=$(info)
 holds "$state" true || fail "$dev does not answer: is the TV on? No row was run"

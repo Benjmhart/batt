@@ -85,4 +85,4 @@ results table with the watcher's words, a follow-up for each failed row, and the
   Media Receiver (so not over 10 s); at 11.9 s it was at 7 s, and a screenshot of the TV showed the film's picture. Sound was
   not heard by anyone in this row.
 
-**Verdict:** open until the owner accepts the two follow-ups in place of a second run of those rows.
+**Verdict:** PASS. Ben accepted the two follow-ups in place of a second run of those rows (2026-12-29).

@@ -1,6 +1,5 @@
 [package]
-# ponytail: provisional package name; crates.io `batt` is taken (unrelated crate). The owner picks the
-# final name before any publish. The binary and the library stay `batt`.
+# crates.io's `batt` is an unrelated crate, so the package is `batt-cast`; the binary and the library are `batt`.
 name = "batt-cast"
 version = "0.1.0"
 edition = "2024"
@@ -9,7 +8,11 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "A Rust drop-in replacement for catt (Cast All The Things)"
 repository = "https://github.com/Benjmhart/batt"
-publish = false
+readme = "README.md"
+keywords = ["chromecast", "cast", "catt", "google-cast"]
+categories = ["command-line-utilities", "multimedia"]
+# What crates.io gets: no tests (they carry a test key), no tools or notes for one home's TV.
+include = ["/src/**/*.rs", "/examples/castiron_shape.rs", "/docs/catt-compat.md", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [lib]
 name = "batt"

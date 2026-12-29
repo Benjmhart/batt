@@ -2,11 +2,15 @@
 
 A Rust drop-in replacement for [catt](https://github.com/skorokithakis/catt) (Cast All The Things):
 the same commands, flags, config file and exit behaviour, so scripts that call `catt` work with `batt`.
-Also a library (`batt`), used by [castiron](https://github.com/Benjmhart/castiron) as its Cast layer.
+Also a library (`batt`) that speaks the Cast v2 protocol.
 
-**Status: pre-alpha, private.** Nothing works yet. The repository stays private until it reaches catt
-parity on real hardware; it is not published to crates.io (the package name is not final: `batt` is
-taken there).
+**Status: 0.1.0, early.** The casting and control commands were run on one real device, a Google TV Streamer, on 2026-12-29
+([docs/hardware-checks.md](https://github.com/Benjmhart/batt/blob/main/docs/hardware-checks.md)); other
+Cast devices are untested. The API may still change.
+
+```
+cargo install batt-cast
+```
 
 - Talks to Google's Default Media Receiver over Cast v2 (TLS, port 8009), discovery over mDNS.
 - Site URLs are resolved by running the `yt-dlp` binary (`yt-dlp` must be on `PATH`).
@@ -33,8 +37,8 @@ batt -d "Living Room" set_default
 
 ## Library
 
-The package is `batt-cast` (provisional: `batt` is taken on crates.io; not published), the library
-crate is `batt`, version 0.1.0, MSRV 1.85. Its API is `batt::castv2`: connect to a Cast device (TLS,
+The package is `batt-cast` (`batt` on crates.io is an unrelated crate), the library crate is `batt`,
+MSRV 1.85: `cargo add batt-cast`, then `use batt::castv2`. Its API is `batt::castv2`: connect to a Cast device (TLS,
 port 8009), launch or join an app by ID, load media with WebVTT text tracks, pause, play, seek, stop,
 read the media status, receive the statuses the device pushes, and talk to any app on its own JSON
 namespaces. The crate root adds `batt::launch_within` (a launch under the caller's own deadline,

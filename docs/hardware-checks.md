@@ -32,4 +32,57 @@ results table with the watcher's words, a follow-up for each failed row, and the
 
 ## Runs
 
-None yet.
+### 2026-12-29, Den TV 2
+
+- **batt:** v0.1.0, built 2026-12-28, repository at `f0e4f14`. **Device:** `192.168.1.68`, a Google TV Streamer ("Den TV 2").
+- **Watcher:** Ben, for all 34 rows. **Log:** `beast-arch-batt-hw-check-20261229.log` in `$OPS` on beast-arch.
+- **The script's verdict:** FAIL, 32 passed and 2 failed. Neither failed row shows a fault in batt; see the follow-ups.
+
+| Row | Result | Exit code | Words, measurements |
+|---|---|---|---|
+| `cast` | pass | 0 |  |
+| `cast_seek_to` | pass | 0 |  |
+| `cast_title` | pass | 0 |  |
+| `cast_volume` | pass | 0 |  |
+| `pause` | pass | 0 |  |
+| `play` | pass | 0 |  |
+| `play_toggle` | pass | 0, 0 |  |
+| `seek` | pass | 0 |  |
+| `rewind` | pass | 0 |  |
+| `ffwd` | pass | 0 |  |
+| `skip` | pass | 0 |  |
+| `volume` | pass | 0 |  |
+| `volumeup` | pass | 0 |  |
+| `volumedown` | pass | 0 |  |
+| `volumemute` | pass | 0, 0 |  |
+| `status` | pass | 0 |  |
+| `info` | pass | 0 |  |
+| `info_json` | pass | 0 |  |
+| `save` | pass | 0 |  |
+| `restore` | pass | 0 |  |
+| `cast_subtitles` | pass | none, it serves the film until its end |  |
+| `subs_off` | pass | 0 |  |
+| `subs_list` | pass | 0 |  |
+| `subs` | pass | 0 |  |
+| `cast_ytdlp_urls` | pass | 0 |  |
+| `add` | pass | 0 |  |
+| `add_play_next` | pass | 0 |  |
+| `remove` | fail | 0 | "only the chromecast logo." |
+| `clear` | pass | 0 |  |
+| `cast_site` | pass | 0 |  |
+| `stop` | pass | 0 |  |
+| `stop_force` | pass | 0 |  |
+| `cast_from_youtube` | fail | - | you: pass; getting ready: YouTube was not open: nothing was cast |
+| `scan` | pass | 0 |  |
+
+**Follow-ups**
+
+- `remove`: only the Cast logo is what an emptied queue should show. The script also measured it: after the film ended, the
+  TV reported no media and no second film for 15 s. The row did not say that the logo is a pass; it does now.
+- `cast_from_youtube`: batt was never run. The script took any key but `y` for "YouTube is not open"; now only `y` or `n`
+  answers. The row was then run by the agent, over adb and with nobody watching, the same day: YouTube opened on the TV, then
+  `batt cast` of the film exited 0. The first look, 4.0 s after the start of the command, found it PLAYING in the Default
+  Media Receiver (so not over 10 s); at 11.9 s it was at 7 s, and a screenshot of the TV showed the film's picture. Sound was
+  not heard by anyone in this row.
+
+**Verdict:** open until the owner accepts the two follow-ups in place of a second run of those rows.

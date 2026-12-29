@@ -476,7 +476,7 @@ run_row() {
         ;;
     status)
         at_two
-        look "Here on the screen: the film's title, a time just after 2:00 and volume 30, as on the TV (OK on the remote shows them)."
+        look "In this terminal, not on the TV: the film's title, a time just after 2:00 and volume 30, as on the TV (it shows them only after OK on the remote)."
         try status
         says '^State: PLAYING'
         says '^Time: 00:02:'
@@ -484,7 +484,7 @@ run_row() {
         ;;
     info)
         at_two
-        look "Here on the screen: a long list; its title, current_time (just after 120) and volume_level (0.3) fit the TV."
+        look "In this terminal, not on the TV: a long list; its title, current_time (just after 120) and volume_level (0.3) fit the TV."
         try info
         says '^player_state: PLAYING'
         says '^current_time: 1[1-5][0-9]'
@@ -492,7 +492,7 @@ run_row() {
         ;;
     info_json)
         at_two
-        look "Here on the screen: the same list as JSON; its title, current_time and volume_level fit the TV."
+        look "In this terminal, not on the TV: the same list as JSON; its title, current_time and volume_level fit the TV."
         try info -j
         [[ -n $dry ]] || holds "$said" "$(between 118 160) and $(level 30)" || trouble "this is not JSON with PLAYING, 2:00 and volume 30"
         ;;
@@ -529,7 +529,7 @@ run_row() {
         ;;
     subs_list)
         local_film
-        look "Here on the screen: one subtitle track, with the number 1."
+        look "In this terminal, not on the TV: one subtitle track, with the number 1."
         try subs -l
         says '^1[[:space:]]'
         ;;
@@ -565,7 +565,7 @@ run_row() {
     remove)
         fresh
         prep add "$second"
-        look "The film jumps to its end, and NO second film starts. Wait to be sure (about 10 s)."
+        look "The film jumps to its end, and NO second film starts: only the Cast logo, or a dark screen, is a pass. Wait to be sure (about 10 s)."
         try remove "$second"
         prep skip
         no_next
@@ -573,7 +573,7 @@ run_row() {
     clear)
         fresh
         prep add "$second"
-        look "The film stops, and NO second film starts. Wait to be sure (about 10 s)."
+        look "The film stops, and NO second film starts: only the Cast logo, or a dark screen, is a pass. Wait to be sure (about 10 s)."
         try clear
         no_next
         ;;
@@ -597,8 +597,11 @@ run_row() {
         ;;
     cast_from_youtube)
         prep stop
-        key y "👉 With the remote, open the YouTube app on the TV.   y = it shows its videos   any other key = it does not:"
-        echo "$REPLY"
+        REPLY=''
+        until [[ $REPLY == [yYnN] ]]; do # another key is a slip, not a no: p was one, and failed the row (2026-12-29)
+            key y "👉 With the remote, open the YouTube app on the TV.   y = it shows its videos   n = it does not:"
+            echo "$REPLY"
+        done
         [[ $REPLY == [yY] ]] || { unready="YouTube was not open: nothing was cast"; return; }
         [[ -n $dry ]] || timing="the TV's app before: $(info | jq -r '.display_name // "none that it reports"'); "
         look "The YouTube app goes away, and Big Buck Bunny plays."
@@ -613,7 +616,7 @@ run_row() {
         [[ -n $dry ]] || note "$timing"
         ;;
     scan)
-        look "Here on the screen: the list of TVs below has $dev. Nothing changes on a TV."
+        look "In this terminal, not on the TV: the list of TVs below has $dev. Nothing changes on a TV."
         try scan
         [[ -n $unasked ]] || says "^${dev//./\\.} - "
         ;;
@@ -990,20 +993,20 @@ self_check() {
     asks ss '' closed '0 | `cast` | skip | 0 | "dog"; getting ready: closed |' || wrong "ask: a row that did not get ready cannot be skipped"
     asks r late '' '1 ; an earlier try: late' || wrong "ask: r loses the problem"
     (
-        patience=0 limit=0 reply=y problem='' tried=''
+        patience=0 limit=0 replies=y problem='' tried=''
         tells=$on tick=0
         info() { echo "$tells"; }
         ms() { echo $tick; }
         reachable() { false; }
         prep() { :; }
         try() { tried=1 tick=12000; }
-        key() { REPLY=$reply; }
+        key() { REPLY=${replies:0:1} replies=${replies:1}; }
         run_row cast_from_youtube
         [[ -n $tried && $problem == *"the network, not batt" && $timing == *YouTube*"did not play within 12 s" ]] || exit 1
-        tells=${on/\"x\"/\"$film\"} tick=0 problem=''
+        tells=${on/\"x\"/\"$film\"} tick=0 problem='' replies=py
         run_row cast_from_youtube
         [[ -z $problem && $timing == *"after 12.0 s, over 10 s: yes" ]] || exit 1
-        reply=x tried=''
+        replies=pn tried=''
         run_row cast_from_youtube
         [[ -z $tried && -z $problem && -n $unready ]]
     ) >/dev/null || wrong "cast_from_youtube: without YouTube, on YouTube's own video, or its time"

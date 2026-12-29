@@ -26,6 +26,7 @@ use a pretend device, which cannot show picture, sound or subtitles.
   earlier one. The local film's `batt cast` runs until the film ends: it has no exit code, unless it stops early.
 - **Verdict:** PASS when every row passed or was skipped for an accepted reason. A run with `--only` or on another TV
   has none, but the recorded verdict may take the rows that failed in the full run from a later `--only` run.
+  The owner may also accept a failed row whose follow-up shows the fault was the script's, not batt's.
 
 A run is recorded under a heading with its date: the `batt` commit, the device and its model, the path of the log, the
 results table with the watcher's words, a follow-up for each failed row, and the verdict.
